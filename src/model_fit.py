@@ -64,9 +64,11 @@ def set_seed(seed):
 # Step 1: turn the datasets from build_datasets() into tensors
 # ==================================================
 
-def prepare_inputs(data):
+def prepare_inputs(data, test_year=None):
     """Convert the dict returned by build_datasets() into train / val / test
-    PyTorch datasets. Scalers and imputation use training data only."""
+    PyTorch datasets. Scalers and imputation use training data only.
+    With test_year, hold out that Finnish calendar year and use the first
+    85% of earlier unique timestamps for training."""
 
     matches = data["matches"].copy()
     batters = data["batters_model"].copy()
@@ -78,7 +80,10 @@ def prepare_inputs(data):
         df["game_id"] = df["game_id"].astype(str)
 
     matches["date"] = pd.to_datetime(matches["date"], utc=True)
-    valid_ids = set(matches["game_id"])   # all matches are used
+    if test_year is not None:
+        match_year = matches["date"].dt.tz_convert("Europe/Helsinki").dt.year
+        matches = matches.loc[match_year <= test_year].copy()
+    valid_ids = set(matches["game_id"])
 
     batters = batters[batters["game_id"].isin(valid_ids)].copy()
     pitchers = pitchers[pitchers["game_id"].isin(valid_ids)].copy()
@@ -166,15 +171,26 @@ def prepare_inputs(data):
         X_hp[i], X_ap[i] = hp[0], ap[0]
 
     # Chronological split by unique dates
-    unique_dates = np.sort(matches["date"].dropna().unique())
-    n_dates = len(unique_dates)
-    train_end, val_end = int(n_dates * TRAIN_FRAC), int(n_dates * VAL_FRAC)
-    if train_end < 1 or val_end <= train_end or val_end >= n_dates:
-        raise ValueError("Not enough unique dates for the split.")
+    if test_year is None:
+        unique_dates = np.sort(matches["date"].dropna().unique())
+        train_end = int(len(unique_dates) * TRAIN_FRAC)
+        val_end = int(len(unique_dates) * VAL_FRAC)
+        train_dates = unique_dates[:train_end]
+        val_dates = unique_dates[train_end:val_end]
+        is_test = matches["date"].isin(unique_dates[val_end:])
+    else:
+        match_year = matches["date"].dt.tz_convert("Europe/Helsinki").dt.year
+        is_test = match_year == test_year
+        prior_dates = np.sort(matches.loc[~is_test, "date"].dropna().unique())
+        train_end = int(len(prior_dates) * VAL_FRAC)
+        train_dates = prior_dates[:train_end]
+        val_dates = prior_dates[train_end:]
 
-    train_idx = np.where(matches["date"].isin(unique_dates[:train_end]))[0]
-    val_idx = np.where(matches["date"].isin(unique_dates[train_end:val_end]))[0]
-    test_idx = np.where(matches["date"].isin(unique_dates[val_end:]))[0]
+    train_idx = np.flatnonzero(matches["date"].isin(train_dates))
+    val_idx = np.flatnonzero(matches["date"].isin(val_dates))
+    test_idx = np.flatnonzero(is_test)
+    if min(len(train_idx), len(val_idx), len(test_idx)) == 0:
+        raise ValueError("Train, validation, and test splits must all contain matches.")
 
     # Batter / pitcher scalers (training matches only)
     train_ids = set(matches.iloc[train_idx]["game_id"])
@@ -245,6 +261,8 @@ def prepare_inputs(data):
         "train": make_ds(train_idx),
         "val": make_ds(val_idx),
         "test": make_ds(test_idx),
+        "test_matches": matches.iloc[test_idx][["game_id", "date", "home", "away", "result"]]
+        .reset_index(drop=True),
         "input_dim": len(FEATURE_COLS),
         "team_input_dim": X_home_team.shape[1],
         "n_train": len(train_idx), "n_val": len(val_idx), "n_test": len(test_idx),
