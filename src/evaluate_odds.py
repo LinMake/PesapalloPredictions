@@ -9,16 +9,19 @@ import torch
 from sklearn.metrics import brier_score_loss, log_loss
 
 from data_construction import BASE_PATH, build_datasets, prepare_data
-from model_fit import fit_model, prepare_inputs
+from model_fit import evaluate, fit_model, prepare_inputs
+from sklearn.linear_model import LogisticRegression
+from torch.utils.data import TensorDataset
 
 
+START_YEAR = 2021
 YEAR = 2026
 SEEDS = (42, 43, 44)
-# Lowest mean validation log loss in the saved history-window sweep.
+# Keep the prior batter, pitcher, PWT and player windows as the starting point.
 HISTORY = dict(
     batter_history_n=15,
     pitcher_history_n=10,
-    team_position_history_n=60,
+    team_position_history_n=8,
     team_runner_history_n=10,
     team_pwt_history_n=60,
     player_sample_size=20,
@@ -88,6 +91,93 @@ def evaluate_scenario(matches, suffix):
     return bets, summary
 
 
+def ensemble(inputs, name):
+    runs = [fit_model(inputs, seed=seed, evaluate_test=False) for seed in SEEDS]
+    val_prob = np.mean([run["val"]["predictions"] for run in runs], axis=0, dtype=np.float64)
+    val_loss = log_loss(inputs["val_matches"]["result"], val_prob, labels=[0, 1])
+    print(f"{name}: validation log loss {val_loss:.5f}")
+    return val_loss, runs
+
+
+def without_spatial(inputs):
+    reduced = dict(inputs)
+    for split in ("train", "val", "test"):
+        tensors = inputs[split].tensors
+        reduced[split] = TensorDataset(*(torch.zeros_like(t) for t in tensors[:4]), *tensors[4:])
+    return reduced
+
+
+def glm_matrices(inputs):
+    matrices = []
+    for split in ("train", "val", "test"):
+        rows = inputs[f"{split}_matches"]
+        columns = ["pwt", "runner_at_3", "000", "001", "010", "100", "101", "011", "110", "111"]
+        matrices.append(np.column_stack([rows[f"home_{col}"] - rows[f"away_{col}"] for col in columns]))
+    train, val, test = matrices
+    median = np.nanmedian(train, axis=0)
+    train, val, test = [np.where(np.isnan(x), median, x) for x in matrices]
+    scale = train.std(axis=0)
+    scale[scale == 0] = 1
+    return [(x - train.mean(axis=0)) / scale for x in (train, val, test)]
+
+
+def compare_models(ctx):
+    windows = [
+        HISTORY,
+        dict(HISTORY, team_position_history_n=4),
+        dict(HISTORY, team_position_history_n=15),
+        dict(HISTORY, team_runner_history_n=30),
+        dict(HISTORY, team_runner_history_n=50),
+    ]
+    candidates = []
+    best = None
+    for history in windows:
+        name = f"Spatial NN ({history['team_position_history_n']} position, {history['team_runner_history_n']} runner)"
+        data = build_datasets(ctx=ctx, progress=False, start_year=START_YEAR, **history)
+        inputs = prepare_inputs(data, test_year=YEAR, start_year=START_YEAR)
+        loss, runs = ensemble(inputs, name)
+        candidates.append({"model": name, "val_loss": loss})
+        if best is None or loss < best[0]:
+            best = (loss, name, inputs, runs)
+
+    spatial_loss, spatial_name, inputs, runs = best
+    no_spatial = without_spatial(inputs)
+    ablation_loss, ablation_runs = ensemble(no_spatial, "Non-spatial NN")
+    train, val, test = glm_matrices(inputs)
+    glm = LogisticRegression(max_iter=1000).fit(train, inputs["train_matches"]["result"])
+    glm_loss = log_loss(inputs["val_matches"]["result"], glm.predict_proba(val)[:, 1])
+    print(f"Team GLM: validation log loss {glm_loss:.5f}")
+    selected = min([(spatial_loss, spatial_name), (ablation_loss, "Non-spatial NN"),
+                    (glm_loss, "Team GLM")])[1]
+
+    matches = inputs["test_matches"][["game_id", "date", "home", "away", "result"]].copy()
+    print("Train/validation/test:", inputs["n_train"], inputs["n_val"], inputs["n_test"])
+    comparison = []
+    for name, loss, members, dataset in (
+        (spatial_name, spatial_loss, runs, inputs["test"]),
+        ("Non-spatial NN", ablation_loss, ablation_runs, no_spatial["test"]),
+        ("Team GLM", glm_loss, None, None),
+    ):
+        if members is None:
+            prob = glm.predict_proba(test)[:, 1]
+        else:
+            holdouts = [evaluate(run["model"], dataset) for run in members]
+            for holdout in holdouts:
+                np.testing.assert_array_equal(holdout["actual"], matches["result"].to_numpy())
+            prob = np.mean([row["predictions"] for row in holdouts], axis=0, dtype=np.float64)
+        if name == selected:
+            matches["model_prob_home"] = prob
+        comparison.append({
+            "model": name,
+            "val_loss": loss,
+            "test_loss": log_loss(matches["result"], prob, labels=[0, 1]),
+            "test_brier": brier_score_loss(matches["result"], prob),
+            "selected": name == selected,
+        })
+    print(pd.DataFrame(comparison).to_string(index=False))
+    return matches, pd.DataFrame(comparison), pd.DataFrame(candidates)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=Path(BASE_PATH))
@@ -101,18 +191,7 @@ def main():
     odds = load_odds(odds_file)
     # The model uses small batches and matrices, so avoid CPU thread overhead.
     torch.set_num_threads(2)
-    data = build_datasets(ctx=prepare_data(args.data_dir), progress=False, **HISTORY)
-    inputs = prepare_inputs(data, test_year=YEAR)
-    matches = inputs["test_matches"].copy()
-    print("Train/validation/test:", inputs["n_train"], inputs["n_val"], inputs["n_test"])
-    predictions = []
-    for seed in SEEDS:
-        run = fit_model(inputs, seed=seed)
-        test = run["test"]
-        np.testing.assert_array_equal(test["actual"], matches["result"].to_numpy())
-        predictions.append(test["predictions"])
-        print(f"Seed {seed}: best epoch {run['best_epoch']}, validation loss {run['val']['loss']:.4f}")
-    matches["model_prob_home"] = np.mean(predictions, axis=0, dtype=np.float64)
+    matches, comparison, sweep = compare_models(prepare_data(args.data_dir))
     matches["model_prob_away"] = 1 - matches["model_prob_home"]
     matches["match_day"] = matches["date"].dt.tz_convert("Europe/Helsinki").dt.tz_localize(None).dt.normalize()
 
@@ -135,6 +214,8 @@ def main():
     payout_99, payout_99_summary = evaluate_scenario(matched, "_99")
     summary = pd.DataFrame([original_summary, payout_99_summary])
     output.mkdir(parents=True, exist_ok=True)
+    comparison.to_csv(output / f"model_comparison_{YEAR}.csv", index=False)
+    sweep.to_csv(output / f"model_window_sweep_{YEAR}.csv", index=False)
     matches.to_csv(output / f"model_predictions_{YEAR}.csv", index=False)
     matched.to_csv(output / f"odds_predictions_{YEAR}.csv", index=False)
     joined.loc[joined["_merge"].ne("both")].to_csv(output / f"odds_unmatched_{YEAR}.csv", index=False)

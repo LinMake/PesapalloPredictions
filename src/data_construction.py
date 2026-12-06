@@ -27,6 +27,10 @@ BASE_PATH = (
 # Part 1: window-independent preparation (run once)
 # ==================================================
 
+def normalize_id(values):
+    return values.astype("string").str.strip().str.replace(r"\.0$", "", regex=True)
+
+
 def prepare_data(base_path=BASE_PATH):
     """Read and precompute everything that does NOT depend on the
     history window sizes. Returns a context dict that can be reused
@@ -43,11 +47,11 @@ def prepare_data(base_path=BASE_PATH):
     player_info_df = pd.read_csv(os.path.join(base_path, "player_info.csv"))
 
     # ---------- Prepare ----------
-    positions_df["date"] = pd.to_datetime(positions_df["date"])
-    matches_df["date"] = pd.to_datetime(matches_df["date"])
+    positions_df["date"] = pd.to_datetime(positions_df["date"], utc=True)
+    matches_df["date"] = pd.to_datetime(matches_df["date"], utc=True)
 
     hit_stats_df = hit_stats_df.rename(columns={"game_date": "date"})
-    hit_stats_df["batter_id"] = hit_stats_df["batter_id"].astype("string")
+    hit_stats_df["batter_id"] = normalize_id(hit_stats_df["batter_id"])
     hit_stats_df["date"] = pd.to_datetime(hit_stats_df["date"])
 
     date_lookup = matches_df[["game_id", "date"]].drop_duplicates("game_id")
@@ -55,13 +59,15 @@ def prepare_data(base_path=BASE_PATH):
         date_lookup, on="game_id", how="left", validate="many_to_one"
     )
 
-    player_info_df["match_date"] = pd.to_datetime(player_info_df["match_date"])
-    starting_squads_df["player_id"] = starting_squads_df["player_id"].astype("string")
-    player_info_df["player_id"] = player_info_df["player_id"].astype("string")
+    starting_squads_df["player_id"] = normalize_id(starting_squads_df["player_id"])
+    player_info_df["player_id"] = normalize_id(player_info_df["player_id"])
+    player_info_df["match_id"] = normalize_id(player_info_df["match_id"])
 
     if starting_squads_df["date"].isna().any():
         raise ValueError("Some lineup game IDs have no matching date.")
 
+    # Spatial rates and their denominator use the same located observations.
+    hit_stats_df = hit_stats_df.loc[hit_stats_df[["x_coord", "y_coord"]].notna().all(axis=1)].copy()
     # Field coordinates and sectors
     hit_stats_df["x_coord"] = hit_stats_df["x_coord"] / 2.5
     hit_stats_df["y_coord"] = abs(hit_stats_df["y_coord"] - 100)
@@ -182,28 +188,40 @@ def prepare_data(base_path=BASE_PATH):
     # ---------- Team position histories ----------
     team_position_histories = {}
     for team_id, group in positions_df.groupby("team_id"):
-        group = group.sort_values("date")
+        by_match = group.pivot(index="date", columns="base_situation", values="positions")
+        by_match = by_match.sort_index().reindex(columns=POSITION_LEVELS)
         team_position_histories[team_id] = {
-            "dates": group["date"].tolist(),
-            "base_situation": group["base_situation"].tolist(),
-            "positions": group["positions"].tolist(),
+            "dates": by_match.index.tolist(),
+            "values": by_match.to_numpy(dtype=float),
         }
 
     # ---------- Player advancement statistics ----------
     active_sources = {
         f: s for f, s in PLAYER_PERCENTAGE_SOURCES.items() if PLAYER_FEATURE_CONFIG[f]
     }
-    for col in sorted({c for s in active_sources.values() for c in s}):
+    source_cols = sorted({col for pair in active_sources.values() for col in pair})
+    player_info_df = player_info_df[["match_id", "player_id"] + source_cols].copy()
+    for col in source_cols:
         player_info_df[col] = pd.to_numeric(player_info_df[col], errors="coerce")
+
+    # Use the match table's kickoff timestamp even if the player export's date differs.
+    lineup_keys = starting_squads_df[["game_id", "player_id", "date"]].dropna().drop_duplicates()
+    lineup_keys = lineup_keys.rename(columns={"game_id": "match_id"})
+    lineup_keys["match_id"] = normalize_id(lineup_keys["match_id"])
+    keys = ["match_id", "player_id"]
+    player_info_df = player_info_df.merge(lineup_keys, on=keys, validate="many_to_one")
+    player_info_df = player_info_df.drop_duplicates()
+    # Conflicting source records cannot be attributed reliably.
+    player_info_df = player_info_df.loc[~player_info_df.duplicated(keys, keep=False)].copy()
 
     for feature, (num, den) in active_sources.items():
         player_info_df[feature] = player_info_df[num] / player_info_df[den].replace(0, np.nan)
         player_info_df[feature] = player_info_df[feature].replace([np.inf, -np.inf], np.nan)
 
-    player_info_df = player_info_df.sort_values(["player_id", "match_date"])
+    player_info_df = player_info_df.sort_values(["player_id", "date"])
     player_histories = {
         pid: {
-            "dates": g["match_date"].tolist(),
+            "dates": g["date"].tolist(),
             "values": g[player_feature_cols].to_numpy(dtype=float),
         }
         for pid, g in player_info_df.groupby("player_id")
@@ -248,13 +266,14 @@ def create_model_features(df):
 def build_datasets(
     batter_history_n=15,
     pitcher_history_n=10,
-    team_position_history_n=60,
+    team_position_history_n=8,
     team_runner_history_n=30,
     team_pwt_history_n=30,
     player_sample_size=20,
     ctx=None,
     save_dir=None,
     progress=True,
+    start_year=None,
 ):
     """Build all model datasets for a given set of history window sizes.
 
@@ -263,7 +282,7 @@ def build_datasets(
     batter_history_n, pitcher_history_n : int
         Number of previous appearances used for batter / pitcher hit stats.
     team_position_history_n : int
-        Number of previous position records used per team.
+        Number of previous matches with position records used per team.
     team_runner_history_n, team_pwt_history_n : int
         Number of previous matches for runner-at-3 mean and Pythagorean win %.
     player_sample_size : int
@@ -275,6 +294,8 @@ def build_datasets(
         If given, CSVs are written there (create one folder per setting).
     progress : bool
         Show the tqdm progress bar.
+    start_year : int, optional
+        First Finnish calendar year to predict. Older games remain in history.
 
     Returns
     -------
@@ -328,10 +349,13 @@ def build_datasets(
         ]
         runner_at_3 = np.mean(runner_values) if runner_values else np.nan
 
-        if len(prev_matches) < 5:
+        pwt_hist = [
+            match for match in history[:end_idx]
+            if np.isfinite(match["runs_scored"]) and np.isfinite(match["runs_against"])
+        ][-team_pwt_history_n:]
+        if len(pwt_hist) < 5:
             pwt = 0.5
         else:
-            pwt_hist = prev_matches[-team_pwt_history_n:]
             rs = sum(x["runs_scored"] for x in pwt_hist)
             ra = sum(x["runs_against"] for x in pwt_hist)
             den = rs ** 2 + ra ** 2
@@ -342,15 +366,12 @@ def build_datasets(
         if ph is not None:
             e = bisect_left(ph["dates"], match_date)
             s = max(0, e - team_position_history_n)
-            prev_pos = pd.DataFrame({
-                "base_situation": ph["base_situation"][s:e],
-                "positions": ph["positions"][s:e],
-            })
-            if not prev_pos.empty:
-                means = prev_pos.groupby("base_situation")["positions"].mean()
-                for level in POSITION_LEVELS:
-                    if level in means.index:
-                        position_features[level] = means[level]
+            prev_pos = ph["values"][s:e]
+            for i, level in enumerate(POSITION_LEVELS):
+                values = prev_pos[:, i]
+                values = values[np.isfinite(values)]
+                if len(values):
+                    position_features[level] = values.mean()
 
         features = {"runner_at_3": runner_at_3, "pwt": pwt}
         features.update(position_features)
@@ -383,6 +404,9 @@ def build_datasets(
     team_rows, player_feature_rows = [], []
 
     matches_sorted = matches_df.sort_values("date")
+    if start_year is not None:
+        years = matches_sorted["date"].dt.tz_convert("Europe/Helsinki").dt.year
+        matches_sorted = matches_sorted.loc[years >= start_year]
     iterator = matches_sorted.itertuples(index=False)
     if progress:
         iterator = tqdm(iterator, total=len(matches_sorted),
@@ -390,6 +414,8 @@ def build_datasets(
 
     for game in iterator:
         game_id, game_date = game.game_id, game.date
+        # A previous kickoff does not establish that its stats were available.
+        cutoff = game_date.tz_convert("Europe/Helsinki").normalize()
         lineups = lineups_by_game.get(game_id, pd.DataFrame())
 
         # Player features in batting order
@@ -408,10 +434,10 @@ def build_datasets(
             if len(lineup) > N_PLAYERS:
                 raise ValueError(f"Too many players in {role} lineup, game {game_id}")
 
+            players_by_position = dict(zip(lineup["att_pos"], lineup["player_id"]))
             for position in range(1, N_PLAYERS + 1):
-                if position in lineup["att_pos"].values:
-                    pid = lineup.loc[lineup["att_pos"] == position, "player_id"].iloc[0]
-                    features = get_player_features(pid, game_date)
+                if position in players_by_position:
+                    features = get_player_features(players_by_position[position], cutoff)
                 else:
                     features = np.full(n_pf, np.nan)
                 for feature, value in zip(player_feature_cols, features):
@@ -426,9 +452,9 @@ def build_datasets(
 
         # Team features
         team_row = {"game_id": game_id, "home_id": game.home, "away_id": game.away}
-        for name, value in get_team_features(game.home, game_date).items():
+        for name, value in get_team_features(game.home, cutoff).items():
             team_row[f"home_{name}"] = value
-        for name, value in get_team_features(game.away, game_date).items():
+        for name, value in get_team_features(game.away, cutoff).items():
             team_row[f"away_{name}"] = value
         team_rows.append(team_row)
 
@@ -440,7 +466,7 @@ def build_datasets(
 
             for pid in lineup["player_id"].dropna().unique():
                 row = {"game_id": game_id, "team": role, "player_id": pid}
-                row.update(dict(zip(feature_cols, get_batter_features(pid, game_date))))
+                row.update(dict(zip(feature_cols, get_batter_features(pid, cutoff))))
                 batter_rows.append(row)
 
             pitcher_ids = lineup.loc[lineup["def_pos"] == "L", "player_id"].dropna().unique()
@@ -448,7 +474,7 @@ def build_datasets(
                 continue
             pid = pitcher_ids[0]
             row = {"game_id": game_id, "team": role, "player_id": pid}
-            row.update(dict(zip(feature_cols, get_pitcher_features(pid, game_date))))
+            row.update(dict(zip(feature_cols, get_pitcher_features(pid, cutoff))))
             pitcher_rows.append(row)
 
     # ---------- Output DataFrames ----------

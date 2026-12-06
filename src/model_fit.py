@@ -64,7 +64,7 @@ def set_seed(seed):
 # Step 1: turn the datasets from build_datasets() into tensors
 # ==================================================
 
-def prepare_inputs(data, test_year=None):
+def prepare_inputs(data, test_year=None, start_year=None):
     """Convert the dict returned by build_datasets() into train / val / test
     PyTorch datasets. Scalers and imputation use training data only.
     With test_year, hold out that Finnish calendar year and use the first
@@ -80,8 +80,10 @@ def prepare_inputs(data, test_year=None):
         df["game_id"] = df["game_id"].astype(str)
 
     matches["date"] = pd.to_datetime(matches["date"], utc=True)
+    match_year = matches["date"].dt.tz_convert("Europe/Helsinki").dt.year
+    if start_year is not None:
+        matches = matches.loc[match_year >= start_year].copy()
     if test_year is not None:
-        match_year = matches["date"].dt.tz_convert("Europe/Helsinki").dt.year
         matches = matches.loc[match_year <= test_year].copy()
     valid_ids = set(matches["game_id"])
 
@@ -231,8 +233,10 @@ def prepare_inputs(data, test_year=None):
     print("\nFeatures with most missing values:")
     print(missing_df.head(25).to_string(index=False))
 
-    team_median = np.nanmedian(X_team_train, axis=0)
-    team_median = np.where(np.isnan(team_median), 0.0, team_median)
+    team_median = np.zeros(X_team_train.shape[1], dtype=np.float32)
+    team_median[~all_nan] = np.nanmedian(X_team_train[:, ~all_nan], axis=0)
+    X_home_team[:, all_nan] = 0.0
+    X_away_team[:, all_nan] = 0.0
     X_home_team = np.where(np.isnan(X_home_team), team_median, X_home_team)
     X_away_team = np.where(np.isnan(X_away_team), team_median, X_away_team)
 
@@ -261,8 +265,9 @@ def prepare_inputs(data, test_year=None):
         "train": make_ds(train_idx),
         "val": make_ds(val_idx),
         "test": make_ds(test_idx),
-        "test_matches": matches.iloc[test_idx][["game_id", "date", "home", "away", "result"]]
-        .reset_index(drop=True),
+        "train_matches": matches.iloc[train_idx].reset_index(drop=True),
+        "val_matches": matches.iloc[val_idx].reset_index(drop=True),
+        "test_matches": matches.iloc[test_idx].reset_index(drop=True),
         "input_dim": len(FEATURE_COLS),
         "team_input_dim": X_home_team.shape[1],
         "n_train": len(train_idx), "n_val": len(val_idx), "n_test": len(test_idx),
@@ -347,7 +352,7 @@ def evaluate(model, dataset):
     }
 
 
-def fit_model(inputs, seed=42, verbose=False):
+def fit_model(inputs, seed=42, verbose=False, evaluate_test=True):
     """Train one model on the output of prepare_inputs().
 
     Early stopping and model selection use the validation set. Test metrics
@@ -398,7 +403,7 @@ def fit_model(inputs, seed=42, verbose=False):
     model.load_state_dict(best_state)
 
     val = evaluate(model, inputs["val"])
-    test = evaluate(model, inputs["test"])
+    test = evaluate(model, inputs["test"]) if evaluate_test else None
     return {
         "model": model,
         "best_epoch": best_epoch,
