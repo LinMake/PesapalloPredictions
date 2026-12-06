@@ -123,7 +123,7 @@ def tensor_inputs(spatial, exposure, train_mask, test_mask):
     return convert(train_mask), convert(test_mask)
 
 
-def fit_correction(train, test, outcomes, offset_train, offset_test, linear):
+def fit_correction(train, test, outcomes, offset_train, offset_test, linear, model_factory=None):
     features = train[0].shape[-1]*train[0].shape[-2]
     base = torch.as_tensor(offset_train, dtype=torch.float32)
     heldout = torch.as_tensor(offset_test, dtype=torch.float32)
@@ -131,7 +131,7 @@ def fit_correction(train, test, outcomes, offset_train, offset_test, linear):
     forecasts = {(epoch, weight): [] for epoch in EPOCHS for weight in WEIGHTS}
     for seed in SEEDS:
         set_seed(seed)
-        model = SpatialMatchup(features, linear=linear)
+        model = SpatialMatchup(features, linear=linear) if model_factory is None else model_factory(features)
         optimizer = torch.optim.AdamW(model.parameters(), lr=0.003, weight_decay=0.04)
         batches = DataLoader(TensorDataset(*train, y, base), batch_size=64, shuffle=True)
         for epoch in range(1, max(EPOCHS)+1):

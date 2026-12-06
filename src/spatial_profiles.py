@@ -41,7 +41,7 @@ def bin_weights(x, depth, layout):
     ]
 
 
-def batting_aggregates(hits, layout):
+def batting_aggregates(hits, layout, hit_stats=HIT_STATS):
     x = hits["x_coord"].to_numpy(dtype=float)
     y = hits["y_coord"].to_numpy(dtype=float)
     valid = np.isfinite(x) & np.isfinite(y) & (x >= 0) & (x <= 100) & (y >= 0) & (y <= 100)
@@ -50,7 +50,7 @@ def batting_aggregates(hits, layout):
     hits = hits.loc[valid]
     keys = pd.MultiIndex.from_frame(hits[["game_id", "player_id"]])
     group, unique = pd.factorize(keys)
-    channels = np.column_stack((np.ones(len(hits)), hits[list(HIT_STATS)].to_numpy(dtype=float)))
+    channels = np.column_stack((np.ones(len(hits)), hits[list(hit_stats)].to_numpy(dtype=float)))
     n_bins, assignments = bin_weights(x[valid]/100, 1-y[valid]/100, layout)
     profiles = np.zeros((len(unique)+1, n_bins, channels.shape[1]), dtype=np.float32)
     for position, weight in assignments:
@@ -74,8 +74,8 @@ def previous_appearance_totals(roster, values, n, target_ids):
     return roster.loc[targets], totals
 
 
-def profile_layout(hits, roster, ordered_ids, layout):
-    keys, values = batting_aggregates(hits, layout)
+def profile_layout(hits, roster, ordered_ids, layout, windows=(15, 10), hit_stats=HIT_STATS):
+    keys, values = batting_aggregates(hits, layout, hit_stats)
     references = keys.get_indexer(pd.MultiIndex.from_frame(roster[["game_id", "player_id"]]))
     by_batter = values[references]
     shape = values.shape[1:]
@@ -91,8 +91,8 @@ def profile_layout(hits, roster, ordered_ids, layout):
     against = team_totals[team_keys.get_indexer(pd.MultiIndex.from_frame(opposition))]
 
     target_ids = set(ordered_ids)
-    batting_rows, batting = previous_appearance_totals(roster, by_batter, 15, target_ids)
-    pitcher_rows, pitching = previous_appearance_totals(pitchers, against, 10, target_ids)
+    batting_rows, batting = previous_appearance_totals(roster, by_batter, windows[0], target_ids)
+    pitcher_rows, pitching = previous_appearance_totals(pitchers, against, windows[1], target_ids)
     game_index = {game_id: i for i, game_id in enumerate(ordered_ids)}
     spatial = np.zeros((len(ordered_ids), 2, 4)+shape, dtype=np.float32)
     slot = pd.cut(batting_rows["att_pos"], [0, 4, 9, 12], labels=False)
@@ -113,7 +113,7 @@ def profile_layout(hits, roster, ordered_ids, layout):
     return spatial/(exposure[..., None, None]+20), np.log1p(exposure)
 
 
-def spatial_profiles(data_dir, ordered_ids, layouts=LAYOUTS):
+def spatial_profiles(data_dir, ordered_ids, layouts=LAYOUTS, windows=(15, 10), additional_stats=()):
     data_dir = Path(data_dir)
     roster = pd.read_csv(data_dir/"starting_squads.csv",
                          usecols=["game_id", "team_role", "player_id", "att_pos", "def_pos"])
@@ -122,9 +122,10 @@ def spatial_profiles(data_dir, ordered_ids, layouts=LAYOUTS):
     dates = pd.read_csv(data_dir/"all_home_runner_at_3.csv", usecols=["game_id", "date"])
     dates["day"] = local_day(pd.to_datetime(dates.pop("date"), utc=True))
     roster = roster.merge(dates, on="game_id", validate="many_to_one")
+    hit_stats = HIT_STATS + tuple(additional_stats)
     hits = pd.read_csv(data_dir/"hit_stats.csv",
-                       usecols=["game_id", "batter_id", "x_coord", "y_coord", *HIT_STATS])
+                       usecols=["game_id", "batter_id", "x_coord", "y_coord", *hit_stats])
     hits["player_id"] = normalize_id(hits.pop("batter_id"))
-    hits[list(HIT_STATS)] = hits[list(HIT_STATS)].apply(pd.to_numeric, errors="coerce").fillna(0)
+    hits[list(hit_stats)] = hits[list(hit_stats)].apply(pd.to_numeric, errors="coerce").fillna(0)
     for layout in layouts:
-        yield layout, profile_layout(hits, roster, ordered_ids, layout)
+        yield layout, profile_layout(hits, roster, ordered_ids, layout, windows, hit_stats)
