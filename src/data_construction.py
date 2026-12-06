@@ -5,72 +5,23 @@ import numpy as np
 import pandas as pd
 from tqdm.auto import tqdm
 
+from config import (
+    N_PLAYERS,
+    AREA_LEVELS,
+    POSITION_LEVELS,
+    FEATURE_CONFIG,
+    PLAYER_FEATURE_CONFIG,
+    PLAYER_PERCENTAGE_SOURCES,
+    player_feature_cols,
+    point_vars,
+    home_player_cols,
+    away_player_cols,
+)
+
 BASE_PATH = (
     r"C:\Users\Marku\Documents\Yliopisto"
     r"\Ohjelmointi\OmatProjektit\Pesapallo\data\analysis"
 )
-
-N_PLAYERS = 12
-
-AREA_LEVELS = [
-    "upper_left", "upper_middle", "upper_right",
-    "middle_left", "middle_middle", "middle_right",
-    "bottom_left", "bottom_right",
-]
-
-POSITION_LEVELS = ["000", "001", "010", "100", "101", "011", "110", "111"]
-
-PLAYER_FEATURE_CONFIG = {
-    "batadv_succeeded_percentage": True,
-    "batadv_caughts_percentage": True,
-    "batadv_outs_percentage": True,
-    "runpadv_succeeded_percentage": True,
-    "runpadv_caughts_percentage": True,
-    "runpadv_outs_percentage": True,
-    "runtadv_succeeded_percentage": True,
-    "runtadv_caughts_percentage": True,
-    "runtadv_out_percentage": True,
-}
-
-FEATURE_CONFIG = {
-    "pointhits_4": True, "pointhits_3": True,
-    "pointhits_2": True, "pointhits_1": True,
-    "tailhits_4": True, "tailhits_3": True,
-    "tailhits_2": True, "tailhits_1": True,
-    "out_1": True, "out_2": True, "out_3": True, "out_4": True,
-    "log_n_hits": True,
-}
-
-PLAYER_PERCENTAGE_SOURCES = {
-    "batadv_succeeded_percentage": ("batadv_succeeded", "batadv_tries"),
-    "batadv_caughts_percentage": ("batadv_caughts", "batadv_tries"),
-    "batadv_outs_percentage": ("batadv_outs", "batadv_tries"),
-    "runpadv_succeeded_percentage": ("runpadv_succeeded", "runpadv_tries"),
-    "runpadv_caughts_percentage": ("runpadv_caughts", "runpadv_tries"),
-    "runpadv_outs_percentage": ("runpadv_outs", "runpadv_tries"),
-    "runtadv_succeeded_percentage": ("runtadv_succeeded", "runtadv_tries"),
-    "runtadv_caughts_percentage": ("runtadv_caughts", "runtadv_tries"),
-    "runtadv_out_percentage": ("runtadv_out", "runtadv_tries"),
-}
-
-player_feature_cols = [c for c, on in PLAYER_FEATURE_CONFIG.items() if on]
-point_vars = [
-    c for c in [
-        "pointhits_4", "pointhits_3", "pointhits_2", "pointhits_1",
-        "tailhits_4", "tailhits_3", "tailhits_2", "tailhits_1",
-        "out_1", "out_2", "out_3", "out_4",
-    ] if FEATURE_CONFIG[c]
-]
-if not point_vars:
-    raise ValueError("At least one hit-statistic feature must be enabled.")
-
-home_player_cols = [
-    f"home_{c}_{i}" for c in player_feature_cols for i in range(1, N_PLAYERS + 1)
-]
-away_player_cols = [
-    f"away_{c}_{i}" for c in player_feature_cols for i in range(1, N_PLAYERS + 1)
-]
-
 
 # ==================================================
 # Part 1: window-independent preparation (run once)
@@ -128,7 +79,7 @@ def prepare_data(base_path=BASE_PATH):
     ]
     hit_stats_df["area"] = np.select(conditions, AREA_LEVELS, default="unclassified")
 
-    for col in ["pointhits_4", "pointhits_3"]:
+    for col in point_vars:
         hit_stats_df[col] = pd.to_numeric(hit_stats_df[col], errors="coerce").fillna(0)
 
     # ---------- Hit statistics per game/batter ----------
