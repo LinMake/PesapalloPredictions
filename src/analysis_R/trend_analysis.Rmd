@@ -1,0 +1,857 @@
+---
+title: "Game_analysis"
+author: "Markus Linjamäki"
+date: "2024-12-29"
+output: html_document
+---
+
+```{r}
+library(dplyr)
+library(reshape2)
+library(e1071)
+library(TTR)
+```
+
+```{r}
+safe_divide <- function(numerator, denominator) {
+  ifelse(denominator == 0, 0, numerator / denominator)
+}
+
+trend_measure <- function(x){
+  if(any(is.na(x))){
+    return(0)
+  }
+  if(length(x) < 3){
+    return(0)
+  }
+  games <- 1:length(x)
+  lm_model <- lm(x ~ games)
+
+  # Extract the slope
+  trend_slope <- unname(coef(lm_model)["games"])
+  return(trend_slope)
+}
+
+calc_ema <- function(x){
+  
+}
+```
+
+```{r}
+
+# Analyze last game positions
+
+game_results <- read.csv("~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/data/csv/game_results.csv")
+game_results$date <- as.Date(game_results$date, format = "%Y-%m-%d %H:%M:%S")
+
+game_results <- game_results %>% 
+                arrange(desc(date))
+
+file_path <- "~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/data/csv/game_positions.csv"
+# Read the CSV file with Position as a factor
+game_positions <- read.csv(file_path, colClasses = c(Position = "factor"))
+game_positions$date <- as.Date(game_results$date, format = "%Y-%m-%d %H:%M:%S")
+game_positions <- game_positions %>%
+                  arrange(desc(date))
+
+
+empty_pos <- data.frame(Position = factor(c("000", "100", "010", "001", "110", "101", "011", "111")),
+                        res = rep(0,8))
+```
+
+
+```{r}
+player_stats <- read.csv("~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/data/csv/player_stats.csv")
+player_stats$match_date <- as.Date(player_stats$match_date)
+player_stats <- player_stats %>%
+  mutate(
+    home_run_percentage = safe_divide(homeruns, homeruns_tries),
+    scoring_percentage = safe_divide(scorings, scorings_tries),
+    run_percentage = safe_divide(runs, runs_tries),
+    batpe_succeeded_0_percentage = safe_divide(batpe_succeeded_0, batpe_tries_0),
+    batpe_outs_0_percentage = safe_divide(batpe_outs_0, batpe_tries_0),
+    batpe_caughts_0_percentage = safe_divide(batpe_caughts_0, batpe_tries_0),
+    batpe_succeeded_1_percentage = safe_divide(batpe_succeeded_1, batpe_tries_1),
+    batpe_outs_1_percentage = safe_divide(batpe_outs_1, batpe_tries_1),
+    batpe_caughts_1_percentage = safe_divide(batpe_caughts_1, batpe_tries_1),
+    batpe_succeeded_2_percentage = safe_divide(batpe_succeeded_2, batpe_tries_2),
+    batpe_outs_2_percentage = safe_divide(batpe_outs_2, batpe_tries_2),
+    batpe_caughts_2_percentage = safe_divide(batpe_caughts_2, batpe_tries_2),
+    batpe_succeeded_3_percentage = safe_divide(batpe_succeeded_3, batpe_tries_3),
+    batpe_outs_3_percentage = safe_divide(batpe_outs_3, batpe_tries_3),
+    batpe_caughts_3_percentage = safe_divide(batpe_caughts_3, batpe_tries_3),
+    batadv_succeeded_percentage = safe_divide(batadv_succeeded, batadv_tries),
+    batadv_caughts_percentage = safe_divide(batadv_caughts, batadv_tries),
+    batadv_outs_percentage = safe_divide(batadv_outs, batadv_tries),
+    runpadv_succeeded_percentage = safe_divide(runpadv_succeeded, runpadv_tries),
+    runpadv_caughts_percentage = safe_divide(runpadv_caughts, runpadv_tries),
+    runpadv_outs_percentage = safe_divide(runpadv_outs, runpadv_tries),
+    runtadv_succeeded_percentage = safe_divide(runtadv_succeeded, runtadv_tries),
+    runtadv_caughts_percentage = safe_divide(runtadv_caughts, runtadv_tries),
+    runtadv_out_percentage = safe_divide(runtadv_out, runtadv_tries)
+  )
+
+stat_names = c(
+    'home_run_percentage',
+    'scoring_percentage',
+    'run_percentage',
+    'batpe_succeeded_0_percentage',
+    'batpe_outs_0_percentage',
+    'batpe_caughts_0_percentage',
+    'batpe_succeeded_1_percentage',
+    'batpe_outs_1_percentage',
+    'batpe_caughts_1_percentage',
+    'batpe_succeeded_2_percentage',
+    'batpe_outs_2_percentage',
+    'batpe_caughts_2_percentage',
+    'batpe_succeeded_3_percentage',
+    'batpe_outs_3_percentage',
+    'batpe_caughts_3_percentage',
+    'batadv_succeeded_percentage',
+    'batadv_caughts_percentage',
+    'batadv_outs_percentage',
+    'runpadv_succeeded_percentage',
+    'runpadv_caughts_percentage',
+    'runpadv_outs_percentage',
+    'runtadv_succeeded_percentage',
+    'runtadv_caughts_percentage',
+    'runtadv_out_percentage')
+
+```
+
+
+```{r}
+starting_squads <- read.csv("~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/data/csv/starting_squads.csv")
+
+player_stats_df <- c()
+player_stats_df_10 <- c()
+player_stats_df_25 <- c()
+player_stats_df_50 <- c()
+player_stats_df_100 <- c()
+for(ind in 1:nrow(game_results)){
+  print(ind / nrow(game_results))
+  # We can borrow these from other df
+  home <- game_results[ind, 'home_team']  
+  away <- game_results[ind, 'away_team']
+  game_date <- game_results[ind, "date"]
+  match_id <- game_results[ind, "game_id"]
+  game_result <- game_results[ind, "game_result"]
+  game_result_df <- data.frame(res = game_result)
+  home_player_ids <- starting_squads %>%
+    filter(game_id == match_id &
+             team_role == "home") %>%
+    select(player_id) %>% pull()
+  
+  away_player_ids <- starting_squads %>%
+    filter(game_id == match_id &
+             team_role == "away") %>%
+    select(player_id) %>% pull()
+  
+  player_stats_home_10 <- player_stats %>%
+    filter(match_date < game_date &
+             player_id %in% home_player_ids) %>%
+    arrange(match_date) %>%
+    select(player_id, all_of(stat_names)) %>%
+    group_by(player_id) %>%
+    slice_tail(n = 10) %>% 
+    summarize(across(all_of(stat_names), list(mean)), .groups = "drop") %>%
+    select(-player_id) %>%
+    unlist(use.names = FALSE)
+  
+  player_stats_away_10 <- player_stats %>%
+    filter(match_date < game_date &
+             player_id %in% away_player_ids) %>%
+    arrange(match_date) %>%
+    select(player_id, all_of(stat_names)) %>%
+    group_by(player_id) %>%
+    slice_tail(n = 10) %>% 
+    summarize(across(all_of(stat_names), mean), .groups = "drop") %>%
+    select(-player_id) %>%
+    unlist(use.names = FALSE)
+  
+  
+  player_stats_home_25 <- player_stats %>%
+    filter(match_date < game_date &
+             player_id %in% home_player_ids) %>%
+    arrange(match_date) %>%
+    select(player_id, all_of(stat_names)) %>%
+    group_by(player_id) %>%
+    slice_tail(n = 25) %>% 
+    summarize(across(all_of(stat_names), list(mean, trend_measure)), .groups = "drop") %>%
+    select(-player_id) %>%
+    unlist(use.names = FALSE)
+  
+  player_stats_away_25 <- player_stats %>%
+    filter(match_date < game_date &
+             player_id %in% away_player_ids) %>%
+    arrange(match_date) %>%
+    select(player_id, all_of(stat_names)) %>%
+    group_by(player_id) %>%
+    slice_tail(n = 25) %>% 
+    summarize(across(all_of(stat_names), list(mean, trend_measure)), .groups = "drop") %>%
+    select(-player_id) %>%
+    unlist(use.names = FALSE)
+  
+  player_stats_home_50 <- player_stats %>%
+    filter(match_date < game_date &
+             player_id %in% home_player_ids) %>%
+    arrange(match_date) %>%
+    select(player_id, all_of(stat_names)) %>%
+    group_by(player_id) %>%
+    slice_tail(n = 50) %>% 
+    summarize(across(all_of(stat_names), mean), .groups = "drop") %>%
+    select(-player_id) %>%
+    unlist(use.names = FALSE)
+  
+  player_stats_away_50 <- player_stats %>%
+    filter(match_date < game_date &
+             player_id %in% away_player_ids) %>%
+    arrange(match_date) %>%
+    select(player_id, all_of(stat_names)) %>%
+    group_by(player_id) %>%
+    slice_tail(n = 50) %>% 
+    summarize(across(all_of(stat_names), mean), .groups = "drop") %>%
+    select(-player_id) %>%
+    unlist(use.names = FALSE)
+  
+    player_stats_home_100 <- player_stats %>%
+    filter(match_date < game_date &
+             player_id %in% home_player_ids) %>%
+    arrange(match_date) %>%
+    select(player_id, all_of(stat_names)) %>%
+    group_by(player_id) %>%
+    slice_tail(n = 100) %>% 
+    summarize(across(all_of(stat_names), mean), .groups = "drop") %>%
+    select(-player_id) %>%
+    unlist(use.names = FALSE)
+  
+  player_stats_away_100 <- player_stats %>%
+    filter(match_date < game_date &
+             player_id %in% away_player_ids) %>%
+    arrange(match_date) %>%
+    select(player_id, all_of(stat_names)) %>%
+    group_by(player_id) %>%
+    slice_tail(n = 100) %>% 
+    summarize(across(all_of(stat_names), mean), .groups = "drop") %>%
+    select(-player_id) %>%
+    unlist(use.names = FALSE)
+  
+  
+  
+  all_player_stats <- c(player_stats_home_10, player_stats_home_25, player_stats_home_50, player_stats_home_100,
+                        player_stats_away_10, player_stats_away_25, player_stats_away_50, player_stats_away_100,
+                        game_result)
+  
+  player_stats_df <- rbind(player_stats_df, all_player_stats)
+  player_stats_df_10 <- rbind(player_stats_df_10, c(player_stats_home_10, player_stats_away_10,game_result))
+  player_stats_df_25 <- rbind(player_stats_df_25, c(player_stats_home_25, player_stats_away_25,game_result))
+  player_stats_df_50 <- rbind(player_stats_df_50, c(player_stats_home_50, player_stats_away_50,game_result))
+  player_stats_df_100 <- rbind(player_stats_df_100, c(player_stats_home_100, player_stats_away_100,game_result))
+  
+}
+player_stats_df <- as.data.frame(player_stats_df)
+colnames(player_stats_df)[ncol(player_stats_df)] <- "res"
+
+player_stats_df_10 <- as.data.frame(player_stats_df_10)
+colnames(player_stats_df_10)[ncol(player_stats_df_10)] <- "res"
+
+player_stats_df_25 <- as.data.frame(player_stats_df_25)
+colnames(player_stats_df_25)[ncol(player_stats_df_25)] <- "res"
+
+player_stats_df_50 <- as.data.frame(player_stats_df_50)
+colnames(player_stats_df_50)[ncol(player_stats_df_50)] <- "res"
+
+player_stats_df_100 <- as.data.frame(player_stats_df_100)
+colnames(player_stats_df_100)[ncol(player_stats_df_100)] <- "res"
+
+
+
+```
+
+```{r}
+set.seed(22)
+train_ind <- sample(1:3144, 2200 )
+test_ind <- (1:3144)[! (1:3144) %in% train_ind]
+
+for(dataset in list(player_stats_df_10, player_stats_df_25,
+                    player_stats_df_50, player_stats_df_100, player_stats_df )){
+
+  dataset$res <- as.integer(dataset$res)
+  train_data <- dataset[train_ind,]
+  test_data <- dataset[test_ind,]
+  
+  model <- svm(res ~ ., 
+               data = train_data, kernel = "radial", type = "C-classification", probability = TRUE)
+  
+  predictions <- predict(model, test_data)
+  
+  accuracy <- sum(predictions == test_data$res) / nrow(test_data)
+  print(paste("Accuracy:", round(accuracy, 4)))
+  
+}
+
+
+```
+
+
+```{r}
+# MORE ADVANCED STATS
+player_stats_df_50_ad <- c()
+for(ind in 1:nrow(game_results)){
+  print(ind / nrow(game_results))
+  # We can borrow these from other df
+  home <- game_results[ind, 'home_team']  
+  away <- game_results[ind, 'away_team']
+  game_date <- game_results[ind, "date"]
+  match_id <- game_results[ind, "game_id"]
+  game_result <- game_results[ind, "game_result"]
+  game_result_df <- data.frame(res = game_result)
+  home_player_ids <- starting_squads %>%
+    filter(game_id == match_id &
+             team_role == "home") %>%
+    select(player_id) %>% pull()
+  
+  away_player_ids <- starting_squads %>%
+    filter(game_id == match_id &
+             team_role == "away") %>%
+    select(player_id) %>% pull()
+  
+
+  player_stats_home_50 <- player_stats %>%
+    filter(match_date < game_date &
+             player_id %in% home_player_ids) %>%
+    arrange(match_date) %>%
+    select(player_id, all_of(stat_names)) %>%
+    group_by(player_id) %>%
+    slice_tail(n = 50) %>% 
+    summarize(across(all_of(stat_names),       
+        list(
+          mean = mean,
+          sd = sd,
+          trend = trend_measure
+        )),
+      .groups = "drop") %>%
+    select(-player_id) %>%
+    unlist(use.names = FALSE)
+  
+  player_stats_away_50 <- player_stats %>%
+    filter(match_date < game_date &
+             player_id %in% away_player_ids) %>%
+    arrange(match_date) %>%
+    select(player_id, all_of(stat_names)) %>%
+    group_by(player_id) %>%
+    slice_tail(n = 50) %>% 
+    summarize(across(all_of(stat_names),       
+        list(
+          mean = mean,
+          sd = sd,
+          trend = trend_measure
+        )),
+      .groups = "drop") %>%
+    select(-player_id) %>%
+    unlist(use.names = FALSE)
+  
+
+  
+  
+  player_stats_df_50_ad <- rbind(player_stats_df_50_ad, c(player_stats_home_50, player_stats_away_50))
+
+}
+
+player_stats_df_50_ad <- as.data.frame(player_stats_df_50_ad)
+player_stats_df_50_ad$res <- game_results$game_result
+
+```
+
+
+
+
+
+```{r}
+set.seed(22)
+train_ind <- sample(1:3144, 2200 )
+test_ind <- (1:3144)[! (1:3144) %in% train_ind]
+
+for(dataset in list(player_stats_df_50_ad)){
+  train_data <- dataset[train_ind,]
+  test_data <- dataset[test_ind,]
+  
+  model <- svm(res ~ ., data = train_data, kernel = "radial", type = "C-classification", probability = TRUE)
+  
+  predictions <- predict(model, test_data)
+  
+  accuracy <- sum(predictions == test_data$res) / nrow(test_data)
+  print(paste("Accuracy:", round(accuracy, 4)))
+  
+}
+```
+
+
+
+
+
+```{r}
+pos_df_5 <- c()
+pos_df_10 <- c()
+pos_df_15 <- c()
+pos_df_25 <- c()
+pos_df_50 <- c()
+
+for(ind in 1:nrow(game_results)){
+  print(ind / nrow(game_results))
+  # We can borrow these from other df
+  home <- game_results[ind, 'home_team']  
+  away <- game_results[ind, 'away_team']
+  match_date <- game_results[ind, "date"]
+  game_result <- game_results[ind, "game_result"]
+  game_result_df <- data.frame(res = game_result)
+  
+  home_positions = game_positions %>%
+                   filter(date < match_date & team_id == home) %>%
+                   arrange(desc(date))
+  
+  away_positions = game_positions %>%
+                   filter(date < match_date & team_id  == away) %>%
+                   arrange(desc(date))
+
+  
+  home_results_5 <- home_positions %>%
+                    dplyr::filter(date %in% unique(home_positions$date)[0:5]) %>%
+                    group_by(Position) %>%
+                    summarise(res = mean(percentage)) %>%
+                    right_join(empty_pos, by = c("Position")) %>%
+                    mutate(res = ifelse(is.na(res.x), 0, res.x)) %>%
+                    select(Position,res) 
+  
+  home_res_5 <- as.data.frame(t(home_results_5$res))
+  colnames(home_res_5) <- paste("h5_obs",home_results_5$Position, sep = '')
+  
+
+  away_results_5 <- away_positions %>%
+                    dplyr::filter(date %in% unique(away_positions$date)[0:5]) %>%
+                    group_by(Position) %>%
+                    summarise(res = mean(percentage)) %>%
+                    right_join(empty_pos, by = c("Position")) %>%
+                    mutate(res = ifelse(is.na(res.x), 0, res.x)) %>%
+                    select(Position,res) 
+  
+  away_res_5 <- as.data.frame(t(away_results_5$res))
+  colnames(away_res_5) <- paste("a5_obs",away_results_5$Position, sep = '')
+  
+  home_results_10 <- home_positions %>%
+                    dplyr::filter(date %in% unique(home_positions$date)[0:10]) %>%
+                    group_by(Position) %>%
+                    summarise(res = mean(percentage)) %>%
+                    right_join(empty_pos, by = c("Position")) %>%
+                    mutate(res = ifelse(is.na(res.x), 0, res.x)) %>%
+                    select(Position,res) 
+  
+  home_res_10 <- as.data.frame(t(home_results_10$res))
+  colnames(home_res_10) <- paste("h10_obs",home_results_10$Position, sep = '')
+  
+  away_results_10 <- away_positions %>%
+                    dplyr::filter(date %in% unique(away_positions$date)[0:10]) %>%
+                    group_by(Position) %>%
+                    summarise(res = mean(percentage)) %>%
+                    right_join(empty_pos, by = c("Position")) %>%
+                    mutate(res = ifelse(is.na(res.x), 0, res.x)) %>%
+                    select(Position,res)
+  
+  away_res_10 <- as.data.frame(t(away_results_10$res))
+  
+  colnames(away_res_10) <- paste("a10_obs",away_results_10$Position, sep = '')
+  
+  home_results_15 <- home_positions %>%
+                    dplyr::filter(date %in% unique(home_positions$date)[0:15]) %>%
+                    group_by(Position) %>%
+                    summarise(res = mean(percentage)) %>%
+                    right_join(empty_pos, by = c("Position")) %>%
+                    mutate(res = ifelse(is.na(res.x), 0, res.x)) %>%
+                    select(Position,res) 
+  home_res_15 <- as.data.frame(t(home_results_15$res))
+  colnames(home_res_15) <- paste("h15_obs",home_results_15$Position, sep = '')
+  
+  away_results_15 <- away_positions %>%
+                    dplyr::filter(date %in% unique(away_positions$date)[0:15]) %>%
+                    group_by(Position) %>%
+                    summarise(res = mean(percentage)) %>%
+                    right_join(empty_pos, by = c("Position")) %>%
+                    mutate(res = ifelse(is.na(res.x), 0, res.x)) %>%
+                    select(Position,res)
+  away_res_15 <- as.data.frame(t(away_results_15$res))
+  colnames(away_res_15) <- paste("a15_obs",away_results_15$Position, sep = '')
+  
+  home_results_25 <- home_positions %>%
+                    dplyr::filter(date %in% unique(home_positions$date)[0:25]) %>%
+                    group_by(Position) %>%
+                    summarise(res = mean(percentage)) %>%
+                    right_join(empty_pos, by = c("Position")) %>%
+                    mutate(res = ifelse(is.na(res.x), 0, res.x)) %>%
+                    select(Position,res) 
+  home_res_25 <- as.data.frame(t(home_results_25$res))
+  colnames(home_res_25) <- paste("h25_obs",home_results_25$Position, sep = '')
+  
+  
+  away_results_25 <- away_positions %>%
+                    dplyr::filter(date %in% unique(away_positions$date)[0:25]) %>%
+                    group_by(Position) %>%
+                    summarise(res = mean(percentage)) %>%
+                    right_join(empty_pos, by = c("Position")) %>%
+                    mutate(res = ifelse(is.na(res.x), 0, res.x)) %>%
+                    select(Position,res)
+  away_res_25 <- as.data.frame(t(away_results_25$res))
+  colnames(away_res_25) <- paste("a25_obs",away_results_25$Position, sep = '')
+  
+  home_results_50 <- home_positions %>%
+                    dplyr::filter(date %in% unique(home_positions$date)[0:50]) %>%
+                    group_by(Position) %>%
+                    summarise(res = mean(percentage)) %>%
+                    right_join(empty_pos, by = c("Position")) %>%
+                    mutate(res = ifelse(is.na(res.x), 0, res.x)) %>%
+                    select(Position,res) 
+  home_res_50 <- as.data.frame(t(home_results_50$res))
+  colnames(home_res_50) <- paste("h50_obs",home_results_50$Position, sep = '')
+  
+  
+  away_results_50 <- away_positions %>%
+                    dplyr::filter(date %in% unique(away_positions$date)[0:50]) %>%
+                    group_by(Position) %>%
+                    summarise(res = mean(percentage)) %>%
+                    right_join(empty_pos, by = c("Position")) %>%
+                    mutate(res = ifelse(is.na(res.x), 0, res.x)) %>%
+                    select(Position,res)
+  
+  away_res_50 <- as.data.frame(t(away_results_50$res))
+  colnames(away_res_50) <- paste("a50_obs",away_results_50$Position, sep = '')
+  
+  
+  pos_df_5 <- rbind(pos_df_5,cbind(home_res_5, away_res_5))
+  pos_df_10 <- rbind(pos_df_10,cbind(home_res_10, away_res_10))
+  pos_df_15 <- rbind(pos_df_15,cbind(home_res_15, away_res_15))
+  pos_df_25 <- rbind(pos_df_25,cbind(home_res_25, away_res_25))
+  pos_df_50 <- rbind(pos_df_50,cbind(home_res_50, away_res_50))
+
+
+}
+pos_df_5 <- cbind(data.frame(result = game_results$game_result), pos_df_5)
+pos_df_10 <- cbind(data.frame(result = game_results$game_result), pos_df_10)
+pos_df_15 <- cbind(data.frame(result = game_results$game_result), pos_df_15)
+pos_df_25 <- cbind(data.frame(result = game_results$game_result), pos_df_25)
+pos_df_50 <- cbind(data.frame(result = game_results$game_result), pos_df_50)
+
+all_df <- cbind(pos_df_5, pos_df_10[,-1], pos_df_15[, -1],
+                pos_df_25[, -1], pos_df_50[, -1] )
+
+
+```
+
+```{r}
+set.seed(22)
+train_ind <- sample(1:3144, 2200 )
+test_ind <- (1:3144)[! (1:3144) %in% train_ind]
+
+for(dataset in list(pos_df_5, pos_df_10, pos_df_25, pos_df_50, all_df)){
+  train_data <- dataset[train_ind,]
+  test_data <- dataset[test_ind,]
+  
+  model <- svm(result ~ ., data = train_data, kernel = "radial", type = "C-classification", probability = TRUE)
+  
+  predictions <- predict(model, test_data)
+  
+  accuracy <- sum(predictions == test_data$res) / nrow(test_data)
+  print(paste("Accuracy:", round(accuracy, 4)))
+  
+}
+```
+
+
+
+
+```{r}
+full_model <- lm(result ~ ., data = all_df)
+
+# Stepwise regression (both directions by default)
+stepwise_model <- step(full_model, direction = "both", trace = 0)
+
+summary(stepwise_model)
+```
+
+
+
+
+
+```{r}
+res_df <- c()
+for (ind in 1:nrow(game_results)) {
+  home <- game_results[ind, 'home_team']  
+  away <- game_results[ind, 'away_team']
+  res <- game_results[ind, 'game_result']
+  game_date <- game_results[ind, 'date']
+  
+                              
+  # last 10 games as factors
+  
+  home_trend <- game_results %>% 
+                filter((home_team == home | away_team == home) & date < game_date)
+  
+  home_rest_days <- ifelse(nrow(home_trend) == 0,5, as.integer(game_date - max(home_trend$date)))
+  
+  home_trend <- home_trend %>%
+                mutate(res = as.integer((home_team == home & game_result == 1) | (away_team == home & game_result == 0)))
+  
+  home_trend_fact <- as.factor(home_trend$res)[1:10]
+  home_trend_5 <- mean(home_trend$res[1:5], na.rm = TRUE)
+  home_trend_10 <- mean(home_trend$res[1:10], na.rm = TRUE)
+  home_trend_15 <- mean(home_trend$res[1:15], na.rm = TRUE)
+  home_trend_20 <- mean(home_trend$res[1:20], na.rm = TRUE)
+  home_trend_50 <- mean(home_trend$res[1:50], na.rm = TRUE)
+  home_trend_100 <- mean(home_trend$res[1:100], na.rm = TRUE)
+  
+  away_trend <- game_results %>% 
+                filter((home_team == away | away_team == away) & date < game_date)
+  
+  away_rest_days <- ifelse(nrow(away_trend) == 0,5, as.integer(game_date - max(away_trend$date)))
+
+  
+  away_trend <- away_trend %>%
+                mutate(res = as.integer((home_team == away & game_result == 1) | (away_team == away & game_result == 0)))
+  away_trend_fact <- as.factor(away_trend$res)[10]
+  away_trend_5 <- mean(away_trend$res[1:5], na.rm = TRUE)
+  away_trend_10 <- mean(away_trend$res[1:10], na.rm = TRUE)
+  away_trend_15 <- mean(away_trend$res[1:15], na.rm = TRUE)
+  away_trend_20 <- mean(away_trend$res[1:20], na.rm = TRUE)
+  away_trend_50 <- mean(away_trend$res[1:50], na.rm = TRUE)
+  away_trend_100 <- mean(away_trend$res[1:100], na.rm = TRUE)
+  
+  res_df <- rbind(res_df, c(res, home_trend_5,home_trend_10, 
+                            home_trend_15,home_trend_20, home_trend_50, home_trend_100, 
+                            away_trend_5, away_trend_10, away_trend_15, away_trend_20,
+                            away_trend_50, away_trend_100,
+                            home_rest_days, away_rest_days))
+
+}
+
+res_df[is.nan(res_df)] <- 0
+results_df <- data.frame(res_df)
+colnames(results_df) <- c("res","home_5", "home_10","home_15","home_20","home_50","home_100",
+                          "away_5", "away_10", "away_15", "away_20", "away_50", "away_100",
+                          "home_rest_days","away_rest_days")
+
+```
+
+```{r}
+set.seed(22)
+train_ind <- sample(1:3144, 2200 )
+test_ind <- (1:3144)[! (1:3144) %in% train_ind]
+
+for(dataset in list(results_df)){
+  train_data <- dataset[train_ind,]
+  test_data <- dataset[test_ind,]
+  
+  model <- svm(res ~ ., data = train_data, kernel = "radial", 
+               type = "C-classification", probability = TRUE)
+  
+  predictions <- predict(model, test_data)
+  
+  accuracy <- sum(predictions == test_data$res) / nrow(test_data)
+  print(paste("Accuracy:", round(accuracy, 4)))
+  
+}
+```
+
+
+```{r}
+full_model <- lm(res ~ ., data = results_df)
+
+# Stepwise regression (both directions by default)
+stepwise_model <- step(full_model, direction = "both", trace = 0)
+
+summary(stepwise_model)
+```
+
+
+```{r}
+# Only teams home/away records
+res_df <- c()
+
+for (ind in 1:nrow(game_results)) {
+  home <- game_results[ind, 'home_team']  
+  away <- game_results[ind, 'away_team']
+  res <- game_results[ind, 'game_result']
+  game_date <- game_results[ind, 'date']
+  last_game_date_home <- game_results %>% filter()
+  # last 10 games as factors
+  
+  home_trend <- game_results %>% 
+                filter(home_team == home & date < game_date)
+  
+  home_trend <- home_trend %>%
+                mutate(res = as.integer(game_result == 1))
+  
+  home_trend_fact <- as.factor(home_trend$res)[1:10]
+  home_trend_5 <- mean(home_trend$res[1:5], na.rm = TRUE)
+  home_trend_10 <- mean(home_trend$res[1:10], na.rm = TRUE)
+  home_trend_15 <- mean(home_trend$res[1:15], na.rm = TRUE)
+  home_trend_20 <- mean(home_trend$res[1:20], na.rm = TRUE)
+  home_trend_50 <- mean(home_trend$res[1:50], na.rm = TRUE)
+  home_trend_100 <- mean(home_trend$res[1:100], na.rm = TRUE)
+  
+  away_trend <- game_results %>% 
+                filter(away_team == away & date < game_date)
+  
+  away_trend <- away_trend %>%
+                mutate(res = as.integer(game_result == 0))
+  
+  away_trend_fact <- as.factor(away_trend$res)[10]
+  away_trend_5 <- mean(away_trend$res[1:5], na.rm = TRUE)
+  away_trend_10 <- mean(away_trend$res[1:10], na.rm = TRUE)
+  away_trend_15 <- mean(away_trend$res[1:15], na.rm = TRUE)
+  away_trend_20 <- mean(away_trend$res[1:20], na.rm = TRUE)
+  away_trend_50 <- mean(away_trend$res[1:50], na.rm = TRUE)
+  away_trend_100 <- mean(away_trend$res[1:100], na.rm = TRUE)
+  
+  res_df <- rbind(res_df, c(res, home_trend_5,home_trend_10, home_trend_15,home_trend_20, home_trend_50, home_trend_100, 
+                            away_trend_5, away_trend_10, away_trend_15, away_trend_20, away_trend_50, away_trend_100))
+
+}
+
+res_df[is.nan(res_df)] <- 0
+team_side_trend <- data.frame(res_df)
+colnames(team_side_trend) <- c("res","ohome_5", "ohome_10","ohome_15","ohome_20","ohome_50","ohome_100",
+                          "oaway_5", "oaway_10", "oaway_15", "oaway_20", "oaway_50", "oaway_100")
+```
+
+
+```{r}
+set.seed(22)
+train_ind <- sample(1:3144, 2200 )
+test_ind <- (1:3144)[! (1:3144) %in% train_ind]
+
+train_data <- team_side_trend[train_ind,]
+test_data <- team_side_trend[test_ind,]
+
+model <- svm(res ~ ., data = train_data, kernel = "radial", type = "C-classification", probability = TRUE)
+
+predictions <- predict(model, test_data)
+
+accuracy <- sum(predictions == test_data$res) / nrow(test_data)
+print(paste("Accuracy:", round(accuracy, 4)))
+  
+
+```
+
+
+
+
+# Overall distinct results: best way to predict game is to use overall mean of last 50 games and specific mean of last 15 games on home/away
+
+
+```{r}
+# Home/away spesific AND overall trend
+overall_trends <- cbind(team_side_trend[,-1], results_df)
+
+final_data <- cbind(all_df, overall_trends)
+final_data <- final_data[, -1]
+
+train_ind <- sample(1:nrow(final_data), 2200)  # Train indices
+test_ind <- setdiff(1:nrow(final_data), train_ind)  # Test indices
+
+train_data <- final_data[train_ind, ]
+test_data <- final_data[test_ind, ]
+
+# Step 2: Train the logistic regression model
+# We use glm() with family = binomial for logistic regression
+logistic_model <- glm(res ~ ., data = train_data, family = binomial)
+
+# Step 3: Make predictions on the test data
+# Predict probabilities for the positive class (1)
+predictions_prob <- predict(logistic_model, test_data, type = "response")
+
+# Step 4: Apply thresholding to get binary predictions
+# If predicted probability is >= 0.5, classify as 1; otherwise, classify as 0
+predictions_binary <- ifelse(predictions_prob >= 0.5, 1, 0)
+
+# Step 5: Evaluate the model's accuracy
+accuracy <- sum(predictions_binary == test_data$res) / length(test_data$res)
+print(paste("Accuracy:", round(accuracy, 4)))
+
+
+
+```
+
+```{r}
+set.seed(22)
+train_ind <- sample(1:3144, 2200 )
+test_ind <- (1:3144)[! (1:3144) %in% train_ind]
+overall_trends <- cbind(team_side_trend[,-1], results_df)
+train_data <- overall_trends[train_ind,]
+test_data <- overall_trends[test_ind,]
+
+model <- svm(res ~ ., data = train_data, kernel = "radial", type = "C-classification", probability = TRUE)
+
+predictions <- predict(model, test_data)
+
+accuracy <- sum(predictions == test_data$res) / nrow(test_data)
+print(paste("Accuracy:", round(accuracy, 4)))
+```
+```{r}
+# Include player + trend
+set.seed(22)
+train_ind <- sample(1:3144, 2200 )
+test_ind <- (1:3144)[! (1:3144) %in% train_ind]
+player_and_trend <- cbind(results_df[,-1], player_stats_df_25)
+player_and_trend$res <- as.factor(overall_trends$res)
+train_data <- overall_trends[train_ind,]
+test_data <- overall_trends[test_ind,]
+
+model <- svm(res ~ ., data = train_data, kernel = "radial", type = "C-classification", probability = TRUE)
+
+predictions <- predict(model, test_data)
+
+accuracy <- sum(predictions == test_data$res) / nrow(test_data)
+print(paste("Accuracy:", round(accuracy, 4)))
+```
+
+
+
+
+
+```{r}
+# svm
+train_ind <- sample(1:3144, 2200 )
+test_ind <- (1:3144)[! (1:3144) %in% train_ind]
+
+train_data <- final_data[train_ind,]
+test_data <- final_data[test_ind,]
+
+model <- svm(res ~ ., data = train_data, kernel = "radial", type = "C-classification", probability = TRUE)
+
+predictions <- predict(model, test_data)
+
+accuracy <- sum(predictions == test_data$res) / nrow(test_data)
+print(paste("Accuracy:", round(accuracy, 4)))
+
+```
+```{r}
+# Combine all
+svjm_data <- cbind(final_data, player_stats_df[,-ncol(player_stats_df)])
+
+train_ind <- sample(1:3144, 2200 )
+test_ind <- (1:3144)[! (1:3144) %in% train_ind]
+
+train_data <- svjm_data[train_ind,]
+test_data <- svjm_data[test_ind,]
+
+model <- svm(res ~ ., data = train_data, kernel = "radial", type = "C-classification", probability = TRUE)
+
+predictions <- predict(model, test_data)
+
+accuracy <- sum(predictions == test_data$res) / nrow(test_data)
+print(paste("Accuracy:", round(accuracy, 4)))
+
+```
+
+
+
+
+

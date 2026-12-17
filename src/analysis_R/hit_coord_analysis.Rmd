@@ -1,0 +1,430 @@
+---
+title: "Hit stat analysis"
+author: "Markus Linjamäki"
+date: "2026-11-08"
+output: html_document
+---
+
+```{r}
+library(data.table)
+library(dplyr)
+library(dbscan)
+library(ggplot2)
+library(ggforce)
+```
+
+```{r}
+plot_pesapallo_field <- function() {
+
+    ggplot() +
+
+    # 3-pesä ja 2-pesä
+    geom_arc(aes(x0 = 2, y0 = 44.5, start = 0, end = pi, r = 3)) +
+    geom_arc(aes(x0 = 38, y0 = 44.5, start = -pi, end = 0, r = 3)) +
+
+    # 1-pesä
+    geom_arc(aes(x0 = 10.5, y0 = 25, start = -pi / 5,
+                 end = pi / 3, r = 3)) +
+
+    # Takaraja
+    geom_line(aes(x = c(2, 38), y = c(96, 96))) +
+
+    # 3-jatke ja 2-jatke
+    geom_line(aes(x = c(2, 2), y = c(29, 96))) +
+    geom_line(aes(x = c(38, 38), y = c(38, 96))) +
+
+    # 3-pesän ja 2-pesän viivat
+    geom_line(aes(x = c(-5, 2), y = c(41.5, 41.5))) +
+    geom_line(aes(x = c(38, 45), y = c(41.5, 41.5))) +
+
+    # 1-2 juoksuviiva
+    geom_line(aes(x = c(7, 35.5), y = c(22, 43)),
+              lineend = "round") +
+
+    # 2-3 juoksuviiva
+    geom_line(aes(x = c(5, 35), y = c(44.5, 44.5))) +
+
+    # 3-raja ja 2-raja
+    geom_line(aes(x = c(20, 2), y = c(10, 38)),
+              lineend = "round") +
+    geom_line(aes(x = c(22, 38), y = c(10, 38))) +
+
+    # Kotijuoksuviiva
+    geom_line(aes(x = c(15, 2), y = c(10, 29))) +
+
+    # Kotipesäviiva
+    geom_line(aes(x = c(14, 28), y = c(10, 10))) +
+
+    # Kotipesän kaaret
+    geom_arc(aes(x0 = 21, y0 = 10, start = -pi / 2,
+                 end = -pi, r = 5)) +
+    geom_arc(aes(x0 = 21, y0 = 10, start = pi,
+                 end = pi / 2, r = 5)) +
+    geom_arc(aes(x0 = 21, y0 = 10, start = pi,
+                 end = pi / 2, r = 7)) +
+    geom_arc(aes(x0 = 21, y0 = 10, start = -pi,
+                 end = -pi / 2, r = 7)) +
+
+      # Etukaari
+    geom_arc(aes(x0 = 21, y0 = 10, start = -pi / 3,
+                 end = pi / 3, r = 2)) +
+
+    coord_fixed(
+      xlim = c(-5, 45),
+      ylim = c(0, 100)
+    ) +
+    # Alueiden jakoviivat
+
+    # Upper section: 3 areas
+    geom_segment(aes(x = 14, xend = 14,
+                     y = 30, yend = 96),
+                 color = "green4") +
+    geom_segment(aes(x = 26, xend = 26,
+                     y = 30, yend = 96),
+                 color = "green4") +
+
+    # Vertical divisions
+    geom_segment(aes(x = 14, xend = 14,
+                     y = 40, yend = 96),
+                 color = "green4") +
+    geom_segment(aes(x = 26, xend = 26,
+                     y = 40, yend = 96),
+                 color = "green4") +
+
+    # Horizontal divisions
+    geom_segment(aes(x = 2, xend = 38,
+                     y = 65, yend = 65),
+                 color = "green4") +
+    geom_segment(aes(x = 7, xend = 33.5,
+                     y = 30, yend = 30),
+                 color = "green4") +
+    geom_segment(aes(x = 21, xend = 21,
+                     y = 30, yend = 10),
+                 color = "green4") + 
+    theme_void()
+
+}
+```
+
+```{r}
+game_runs_df <- read.csv(
+  "~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/data/analysis/game_runs_df.csv"
+)
+game_runs_dt <- copy(game_runs_df)
+setDT(game_runs_dt)
+rm(game_runs_df)
+game_runs_dt[j = "date" := as.Date(date)]
+
+starting_squads_df <- read.csv(
+  "~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/data/analysis/starting_squads.csv"
+)
+starting_squads_dt <- copy(starting_squads_df)
+setDT(starting_squads_dt)
+rm(starting_squads_df)
+```
+
+
+```{r}
+all_home_runner_at_3 <- read.csv(
+  "~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/data/analysis/all_home_runner_at_3.csv"
+)
+home_runner_at_3_dt <- copy(all_home_runner_at_3)
+setDT(home_runner_at_3_dt)
+home_runner_at_3_dt[j = "date" := as.Date(date)]
+setorder(home_runner_at_3_dt, -date)
+```
+
+
+```{r}
+#   ottelunTaulukko$xakseli <- ottelunTaulukko$hit.x / 2.5
+# ottelunTaulukko$yakseli <- abs(ottelunTaulukko$hit.y - 100)
+hit_stats <- read.csv(
+  "~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/data/analysis/hit_stats.csv"
+)
+hit_stats_dt <- copy(hit_stats)
+setDT(hit_stats_dt)
+hit_stats_dt[j = "x_coord" := x_coord / 2.5]
+hit_stats_dt[j = "y_coord" := abs(y_coord - 100)]
+
+hit_stats_dt[j = area := fcase(
+
+  # Upper row
+  y_coord > 65 & x_coord < 14, "upper_left",
+  y_coord > 65 & x_coord < 26, "upper_middle",
+  y_coord > 65,                "upper_right",
+
+  # Middle row
+  y_coord > 30 & x_coord < 14, "middle_left",
+  y_coord > 30 & x_coord < 26, "middle_middle",
+  y_coord > 30,                "middle_right",
+
+  # Bottom row
+  y_coord <= 30 & x_coord < 21, "bottom_left",
+  y_coord <= 30,                "bottom_right"
+)]
+
+hit_stats_dt[j ="x_scaled" := (x_coord + 5) / 50]
+hit_stats_dt[j = "y_scaled" := y_coord / 100]
+data.table::setnames(hit_stats_dt, "game_date", "date")
+hit_stats_dt[j = "date" := as.Date(date)]
+setorder(hit_stats_dt, -date)
+
+
+grid_width <- 32
+grid_height <- 64
+
+hit_stats_dt[j = "x_bin" := pmin(
+  floor(x_scaled * grid_width),
+  grid_width - 1
+)]
+
+hit_stats_dt[j = "y_bin" := pmin(
+  floor(y_scaled * grid_height),
+  grid_height - 1
+)]
+
+```
+
+
+```{r}
+
+
+# Select observations with valid coordinates
+hit_stats_dt <- hit_stats_dt[1:400]
+
+hit_stats_dt <- hit_stats_dt[
+  !is.na(x_coord) & !is.na(y_coord)
+]
+
+# Perform DBSCAN
+dbscan_fit <- dbscan(
+  hit_stats_dt[, .(x_coord, y_coord)],
+  eps = 5,
+  minPts = 10
+)
+
+# Add cluster assignments
+hit_stats_dt[, cluster := dbscan_fit$cluster]
+```
+
+
+```{r}
+
+plot_pesapallo_field() +
+
+  geom_point(
+    data = hit_stats_dt,
+    aes(
+      x = x_coord,
+      y = y_coord,
+      colour = area
+    ),
+    size = 2,
+    alpha = 0.7
+  ) +
+
+  scale_colour_brewer(
+    name = "Area",
+    palette = "Set2"
+  )
+
+```
+
+
+```{r}
+for(sample_size in c(10)){
+  n <- nrow(home_runner_at_3_dt)
+  pb <- txtProgressBar(min = 0, max = n, style = 3)
+  player_list <- list()
+  for (i in seq_len(n)) {
+    game <- home_runner_at_3_dt[i]
+    game_date <- game[["date"]]
+    game_id_val <- game[["game_id"]]
+
+    lineup_home <- starting_squads_dt[i = game_id == game_id_val & team_role == "home"]
+    lineup_away <- starting_squads_dt[i = game_id == game_id_val & team_role == "away"]
+    
+    lineup_home_id <- lineup_home[["player_id"]]
+    lineup_away_id <- lineup_away[["player_id"]]
+    
+    home_pitcher_id <- lineup_home[
+      i = def_pos == "L",
+      j = player_id
+    ]
+    
+    away_pitcher_id <- lineup_away[
+      i = def_pos == "L",
+      j = player_id
+    ]
+    
+    home_hit_stats <- c()
+    for(player_id_val in lineup_home_id){
+      # players last 10 games
+      player_game_ids <- unique(
+        hit_stats_dt[
+          date < game_date & batter_id == player_id_val,
+          .(game_id, date)
+        ][order(-date), game_id] 
+      )
+      player_game_ids <- head(player_game_ids, 10)
+      
+      player_hit_stats <- hit_stats_dt[
+        i = game_id %in% player_game_ids & batter_id == player_id_val
+      ]
+    
+      point_hit_4_xy = player_hit_stats[
+        j = .(val = sum(pointhits_4) / .N), keyby = c("area")
+      ]
+      point_hit_4_xy <- point_hit_4_xy[
+        i = area %in% c(
+          "upper_left", "upper_middle", "upper_right",
+          "middle_left", "middle_middle", "middle_right",
+          "bottom_left", "bottom_right"
+      )]
+      home_hit_stats <- c(
+        home_hit_stats,
+        point_hit_4_xy[["val"]]
+      )
+    }
+    
+      # home pitcher  last 10 games
+      player_game_ids <- unique(
+        hit_stats_dt[
+          date < game_date & batter_id == home_pitcher_id,
+          .(game_id, date)
+        ][order(-date), game_id] 
+      )
+      player_game_ids <- head(player_game_ids, 10)
+      
+      player_hit_stats <- hit_stats_dt[
+        i = game_id %in% player_game_ids & batter_id != home_pitcher_id
+      ]
+    
+      point_hit_4_xy = player_hit_stats[
+        j = .(val = sum(pointhits_4) / .N), keyby = c("area")
+      ]
+      point_hit_4_xy <- point_hit_4_xy[
+        i = area %in% c(
+          "upper_left", "upper_middle", "upper_right",
+          "middle_left", "middle_middle", "middle_right",
+          "bottom_left", "bottom_right"
+      )]
+      home_pitcher_hit_stats <- point_hit_4_xy[["val"]]
+      
+    away_hit_stats <- c()
+    for(player_id_val in lineup_away_id){
+      # players last 10 games
+      player_game_ids <- unique(
+        hit_stats_dt[
+          date < game_date & batter_id == player_id_val,
+          .(game_id, date)
+        ][order(-date), game_id] 
+      )
+      player_game_ids <- head(player_game_ids, 10)
+      
+      player_hit_stats <- hit_stats_dt[
+        i = game_id %in% player_game_ids & batter_id == player_id_val
+      ]
+    
+      point_hit_4_xy = player_hit_stats[
+        j = .(val = sum(pointhits_4) / .N), keyby = c("area")
+      ]
+      point_hit_4_xy <- point_hit_4_xy[
+        i = area %in% c(
+          "upper_left", "upper_middle", "upper_right",
+          "middle_left", "middle_middle", "middle_right",
+          "bottom_left", "bottom_right"
+      )]
+      away_hit_stats <- c(
+        away_hit_stats,
+        point_hit_4_xy[["val"]]
+      )
+
+    }
+    
+    # away pitcher  last 10 games
+    player_game_ids <- unique(
+      hit_stats_dt[
+        date < game_date & batter_id == away_pitcher_id,
+        .(game_id, date)
+      ][order(-date), game_id] 
+    )
+    player_game_ids <- head(player_game_ids, 10)
+    
+    player_hit_stats <- hit_stats_dt[
+      i = game_id %in% player_game_ids & batter_id != away_pitcher_id
+    ]
+
+    point_hit_4_xy = player_hit_stats[
+      j = .(val = sum(pointhits_4) / .N), keyby = c("area")
+    ]
+    point_hit_4_xy <- point_hit_4_xy[
+      i = area %in% c(
+        "upper_left", "upper_middle", "upper_right",
+        "middle_left", "middle_middle", "middle_right",
+        "bottom_left", "bottom_right"
+    )]
+    home_pitcher_hit_stats <- point_hit_4_xy[["val"]]
+    
+  
+    setTxtProgressBar(pb, i)
+  }
+  close(pb)
+  player_dt <- rbindlist(player_list)
+  setDT(player_dt)
+  player_dt_complete <- player_dt[complete.cases(player_dt)]
+  
+  
+  setorder(player_dt, date)
+  set.seed(420)
+  
+  # 80/20 train/test split
+  n <- nrow(player_dt_complete)
+  train_n <- floor(0.8 * n)
+  
+  train <- player_dt_complete[1:train_n]
+  test  <- player_dt_complete[(train_n + 1):n]
+  train <- train[j = !c("date", "id")]
+  test <- test[j = !c("date", "id")]
+  
+  
+  # # Fit logistic regression
+  wp_glm <- glm(
+    result ~ .,
+    data = train,
+    family = binomial()
+  )
+
+  # Predicted probability
+  test[, pred_prob := predict(wp_glm, newdata = test, type = "response")]
+  
+  # Predicted winner
+  test[, pred_result := as.integer(pred_prob >= 0.5)]
+  
+  # Prediction accuracy
+  accuracy <- mean(test$pred_result == test$result)
+  accuracies <- c(accuracies,accuracy)
+  
+  wp_rf <- ranger(
+    result ~ .,
+    data = train,
+    probability = TRUE,
+    num.trees = 500,
+    mtry = floor(sqrt(ncol(train) - 1))
+  )
+
+  test[, pred_prob := predict(wp_rf, data = test)$predictions[, 1]]
+  test[, pred_result := as.integer(pred_prob >= 0.5)]
+
+  # Prediction accuracy
+  accuracy <- mean(test$pred_result == test$result)
+  
+}
+```
+
+
+
+
+
+
+

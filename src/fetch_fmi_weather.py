@@ -13,6 +13,7 @@ import math
 from pathlib import Path
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -43,24 +44,40 @@ def fetch(url, cache):
     path = cache / hashlib.sha256(url.encode()).hexdigest()
     if path.exists():
         return path.read_bytes()
-    for attempt in range(3):
+    for attempt in range(1, 4):
         try:
             with LOCK:
                 delay = NEXT_REQUEST-time.monotonic()
                 if delay>0:
                     time.sleep(delay)
                 NEXT_REQUEST = time.monotonic()+0.55
-            req = urllib.request.Request(url,headers={"Accept-Encoding":"gzip"})
+            headers = {
+                "User-Agent": "PesapalloDataAnalysis/1.0",
+                "Accept": "application/zip" if url == GEONAMES else "application/xml, text/xml",
+                "Accept-Encoding": "gzip",
+            }
+            req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req,timeout=30) as reply:
+                status = reply.getcode()
+                if status != 200:
+                    raise urllib.error.HTTPError(url, status, "Unexpected response", reply.headers, None)
                 raw = reply.read()
                 if reply.headers.get("Content-Encoding","").lower()=="gzip":
                     raw = gzip.decompress(raw)
-            path.write_bytes(raw)
-            return raw
-        except (OSError, TimeoutError):
-            if attempt==2:
+        except (OSError, TimeoutError) as error:
+            status = f"HTTP {error.code}" if isinstance(error, urllib.error.HTTPError) else type(error).__name__
+            if isinstance(error, urllib.error.HTTPError) and error.fp is not None:
+                error.close()
+            if attempt == 3:
+                print(f"API request failed ({status}, attempt 3/3).", flush=True)
                 raise
-            time.sleep(2**attempt)
+            print(f"API request returned {status} (attempt {attempt}/3). Retrying in 30 seconds.", flush=True)
+            time.sleep(30)
+            continue
+        path.write_bytes(raw)
+        if attempt > 1:
+            print(f"API request succeeded (HTTP 200, attempt {attempt}/3).", flush=True)
+        return raw
 
 
 def town_centers(towns, cache):

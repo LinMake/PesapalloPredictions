@@ -1,0 +1,431 @@
+---
+title: "Pythagorean winning percentage analysis"
+author: "Markus Linjamäki"
+date: "2026-08-19"
+output: html_document
+---
+
+```{r}
+library(data.table)
+library(dplyr)
+library(zoo)
+```
+
+```{r}
+#mean(pwt_dt$home_pwt, na.rm = TRUE) 0.4927
+#mean(pwt_dt$away_pwt, na.rm = TRUE) # 0.499
+```
+
+
+
+```{r}
+calculate_pwps <- function(dt, team_id, sample_size = 30){
+
+  if(nrow(dt) < 5){
+    return(list(
+      "pwt" = 0.5,
+      "home_pwt" = 0.5,
+      "away_pwt" = 0.5
+    ))
+  }
+
+  # most recent games
+  setorder(dt, -date)
+
+  team_runs_dt <- dt[
+    home == team_id | away == team_id
+  ][
+    , .(
+      runs_scored = ifelse(
+        home == team_id,
+        runs_home_first_period + runs_home_second_period,
+        runs_away_first_period + runs_away_second_period
+      ),
+      runs_against = ifelse(
+        home == team_id,
+        runs_away_first_period + runs_away_second_period,
+        runs_home_first_period + runs_home_second_period
+      ),
+      is_home = home == team_id
+    )
+  ][1:min(sample_size, .N)]
+
+  # Overall Pythagorean win percentage
+  pwt = sum(team_runs_dt$runs_scored)^2 /
+    (
+      sum(team_runs_dt$runs_scored)^2 +
+      sum(team_runs_dt$runs_against)^2
+    )
+
+  # Home games
+  home_runs_dt <- team_runs_dt[is_home == TRUE]
+
+  home_pwt = sum(home_runs_dt$runs_scored)^2 /
+    (
+      sum(home_runs_dt$runs_scored)^2 +
+      sum(home_runs_dt$runs_against)^2
+    )
+
+  # Away games
+  away_runs_dt <- team_runs_dt[is_home == FALSE]
+
+  away_pwt = sum(away_runs_dt$runs_scored)^2 /
+    (
+      sum(away_runs_dt$runs_scored)^2 +
+      sum(away_runs_dt$runs_against)^2
+    )
+
+  return(list(
+    "pwt" = pwt,
+    "home_pwt" = home_pwt,
+    "away_pwt" = away_pwt
+  ))
+}
+
+#' Calculate winning percentage
+#'
+#' @param dt 
+#' @param team_id 
+#'
+#' @return
+#' @export
+#'
+#' @examples
+calculate_wp <- function(dt, team_id){
+  games_won = nrow(
+    dt[i = home == team_id & result == 1]
+  ) + 
+  nrow(
+    dt[i = away == team_id & result == 0]
+  )
+  
+  number_of_games = nrow(
+    dt[i = home == team_id | away == team_id]
+  )
+  return(games_won / number_of_games)
+}
+
+calculate_game_positions <- function(dt, sample_size = 20){
+  setorder(dt, -date)
+  pos_order <- c("000", "100", "010", "001", "110", "101", "011", "111")
+  averages <- c(16, 20,10,3,17,8,3,9)
+  average_pos_df <- data.frame(
+    Position = pos_order,
+    pos_mean = averages
+  )
+  
+  position_means <- dt[
+    i = 1:sample_size,
+    j = .(pos_mean = mean(Count)),
+    keyby = Position
+  ]
+  position_means <- position_means[-1]
+  fallback <- setNames(averages, pos_order)
+  
+  position_means <- merge(
+    data.table(Position = pos_order),
+    position_means,
+    by = "Position",
+    all.x = TRUE
+  )
+  
+  position_means[
+    is.na(pos_mean),
+    pos_mean := fallback[Position]
+  ]
+  position_means[, Position := factor(Position, levels = pos_order)]
+  
+  setorder(position_means, Position)
+  return(position_means[["pos_mean"]])
+}
+
+
+calculate_ballpark_factor <- function(dt, team_id, sample_size = 30){
+
+  if(nrow(dt) < 5){
+    return(1)
+  }
+
+  # most recent games
+  setorder(dt, -date)
+
+  team_runs_dt <- dt[
+    home == team_id | away == team_id
+  ][
+    , .(
+      runs_scored =
+        runs_home_first_period +
+        runs_home_second_period +
+        runs_away_first_period +
+        runs_away_second_period,
+      is_home = home == team_id
+    )
+  ][1:min(sample_size, .N)]
+
+  home_runs <- team_runs_dt[
+    is_home == TRUE,
+    sum(runs_scored)
+  ]
+
+  away_runs <- team_runs_dt[
+    is_home == FALSE,
+    sum(runs_scored)
+  ]
+
+  ball_park_factor <- home_runs / away_runs
+
+  return(ball_park_factor)
+}
+
+
+
+```
+
+
+
+```{r}
+# season data without playoffs
+game_runs_df <- read.csv(
+  "~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/data/analysis/game_runs_df.csv"
+)
+game_runs_dt <- copy(game_runs_df)
+setDT(game_runs_dt)
+head(game_runs_dt)
+
+game_positions_df <- read.csv(
+  "~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/data/analysis/game_positions.csv",
+  colClasses = c(Position = "character")
+)
+game_positions_dt <- copy(game_positions_df)
+setDT(game_positions_dt)
+rm(game_positions_df)
+```
+
+```{r}
+game_runs_dt[j = "date" := as.Date(date)]
+game_positions_dt[j = "date" := as.Date(date)]
+```
+
+
+
+
+```{r}
+# it appears that sample size 20 is the best with accuracy of 0.727...
+
+accuracies <- c()
+for(sample_size in seq(20,30,5)){
+  n <- nrow(game_runs_dt)
+  pwt_df <- vector("list", n)
+  pb <- txtProgressBar(min = 0, max = n, style = 3)
+  setorder(game_runs_dt, -date)
+
+  for (i in seq_len(n)) {
+    game <- game_runs_dt[i]
+    home_id <- game$home
+    away_id <- game$away
+    game_date <- game$date
+  
+    season_games <- game_runs_dt[
+      date < game_date
+    ]
+  
+    season_games_home <- season_games[
+      home == home_id | away == home_id
+    ]
+  
+    season_games_away <- season_games[
+      home == away_id | away == away_id
+    ]
+  
+    home_pwt <- calculate_pwps(season_games_home, home_id, sample_size)
+    away_pwt <- calculate_pwps(season_games_away, away_id, sample_size)
+    home_wp = calculate_wp(season_games_home, home_id)
+    away_wp = calculate_wp(season_games_away, away_id)
+    home_wp = if_else(is.null(home_wp), NaN, home_wp)
+    away_wp = if_else(is.null(away_wp), NaN, away_wp)
+    home_ball_park_factor <- calculate_ballpark_factor(season_games_home, home_id, sample_size)
+    away_ball_park_factor <- calculate_ballpark_factor(season_games_away, away_id, sample_size)
+    
+    home_season_game_positions <- game_positions_dt[
+      team_id == home_id & date < game_date
+    ]
+    away_season_game_positions <- game_positions_dt[
+      team_id == away_id & date < game_date
+    ]
+    home_game_pos_means <- calculate_game_positions(
+      home_season_game_positions,
+      sample_size
+    )
+    
+    pwt_df[[i]] <- data.frame(
+      game_id = game$id,
+      home_id = game$home,
+      away_id = game$away,
+      home_wp = home_wp,
+      away_wp = away_wp,
+      result = game$result,
+      date = game$date,
+      home_pwt = home_pwt$pwt,
+      away_pwt = away_pwt$pwt,
+      home_home_pwt = home_pwt$home_pwt,
+      home_away_pwt = home_pwt$away_pwt,
+      away_home_pwt = away_pwt$home_pwt,
+      away_away_pwt = away_pwt$away_pwt,
+      home_ball_park_factor = home_ball_park_factor,
+      away_ball_park_factor = away_ball_park_factor
+    )
+    setTxtProgressBar(pb, i)
+  
+  }
+  close(pb)
+  pwt_dt <- rbindlist(pwt_df)
+  setDT(pwt_dt)
+  pwt_dt[j = "pwt_diff" := home_pwt - away_pwt]
+  pwt_dt[j = "pwt_venue_diff" := home_home_pwt - away_away_pwt]
+  pwt_dt[j = "wp_diff" := home_wp - away_wp]
+  pwt_dt_complete <- pwt_dt[complete.cases(pwt_dt)]
+  
+  setorder(pwt_dt_complete, date)
+  set.seed(420)
+  
+  # 80/20 train/test split
+  n <- nrow(pwt_dt_complete)
+  train_n <- floor(0.8 * n)
+  
+  train <- pwt_dt_complete[1:train_n]
+  test  <- pwt_dt_complete[(train_n + 1):n]
+  
+  # Fit logistic regression
+  wp_glm <- glm(
+    result ~ pwt_diff,
+    data = train,
+    family = binomial()
+  )
+  
+  # Predicted probability
+  test[, pred_prob := predict(wp_glm, newdata = test, type = "response")]
+  
+  # Predicted winner
+  test[, pred_result := as.integer(pred_prob >= 0.5)]
+  
+  # Prediction accuracy
+  accuracy <- mean(test$pred_result == test$result)
+  accuracies <- c(accuracies,accuracy)
+}
+
+```
+
+
+```{r}
+n <- nrow(game_runs_dt)
+pwt_df <- vector("list", n)
+pb <- txtProgressBar(min = 0, max = n, style = 3)
+setorder(game_runs_dt, -date)
+sample_size <- 20
+for (i in seq_len(n)) {
+  game <- game_runs_dt[i]
+
+  home_id <- game$home
+  away_id <- game$away
+  game_date <- game$date
+
+  season_games <- game_runs_dt[
+    date < game_date
+  ]
+
+  season_games_home <- season_games[
+    home == home_id | away == home_id
+  ]
+
+  season_games_away <- season_games[
+    home == away_id | away == away_id
+  ]
+
+  home_pwt <- calculate_pwps(season_games_home, home_id, sample_size)
+  away_pwt <- calculate_pwps(season_games_away, away_id, sample_size)
+  home_wp = calculate_wp(season_games_home, home_id)
+  away_wp = calculate_wp(season_games_away, away_id)
+  home_wp = if_else(is.null(home_wp), NaN, home_wp)
+  away_wp = if_else(is.null(away_wp), NaN, away_wp)
+  home_ball_park_factor <- calculate_ballpark_factor(season_games_home, home_id, sample_size)
+  away_ball_park_factor <- calculate_ballpark_factor(season_games_away, away_id, sample_size)
+  
+  
+  pwt_df[[i]] <- data.frame(
+    game_id = game$id,
+    home_id = game$home,
+    away_id = game$away,
+    home_wp = home_wp,
+    away_wp = away_wp,
+    result = game$result,
+    date = game$date,
+    home_pwt = home_pwt$pwt,
+    away_pwt = away_pwt$pwt,
+    home_home_pwt = home_pwt$home_pwt,
+    home_away_pwt = home_pwt$away_pwt,
+    away_home_pwt = away_pwt$home_pwt,
+    away_away_pwt = away_pwt$away_pwt,
+    home_ball_park_factor = home_ball_park_factor,
+    away_ball_park_factor = away_ball_park_factor
+  )
+  setTxtProgressBar(pb, i)
+
+}
+close(pb)
+pwt_dt <- rbindlist(pwt_df)
+setDT(pwt_dt)
+pwt_dt[j = "pwt_diff" := home_pwt - away_pwt]
+pwt_dt[j = "pwt_venue_diff" := home_home_pwt - away_away_pwt]
+pwt_dt[j = "wp_diff" := home_wp - away_wp]
+pwt_dt_complete <- pwt_dt[complete.cases(pwt_dt)]
+
+setorder(pwt_dt_complete, date)
+set.seed(420)
+
+# 80/20 train/test split
+n <- nrow(pwt_dt_complete)
+train_n <- floor(0.8 * n)
+
+train <- pwt_dt_complete[1:train_n]
+test  <- pwt_dt_complete[(train_n + 1):n]
+
+# Fit logistic regression
+wp_glm <- glm(
+  result ~ pwt_diff,
+  data = train,
+  family = binomial()
+)
+
+# Predicted probability
+test[, pred_prob := predict(wp_glm, newdata = test, type = "response")]
+
+# Predicted winner
+test[, pred_result := as.integer(pred_prob >= 0.5)]
+
+# Prediction accuracy
+accuracy <- mean(test$pred_result == test$result)
+accuracy
+
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

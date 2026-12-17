@@ -1,0 +1,606 @@
+---
+title: "Pythagorean winning percentage analysis"
+author: "Markus Linjamäki"
+date: "2026-08-19"
+output: html_document
+---
+
+```{r}
+library(data.table)
+library(dplyr)
+library(zoo)
+library(ranger)
+library(xgboost)
+```
+
+```{r}
+#mean(pwt_dt$home_pwt, na.rm = TRUE) 0.4927
+#mean(pwt_dt$away_pwt, na.rm = TRUE) # 0.499
+```
+
+
+
+
+
+
+
+```{r}
+calculate_game_positions <- function(dt, sample_size = 20){
+  setorder(dt, -date)
+  pos_order <- c("000", "100", "010", "001", "110", "101", "011", "111")
+  averages <- c(16, 20,10,3,17,8,3,9)
+  average_pos_df <- data.frame(
+    Position = pos_order,
+    pos_mean = averages
+  )
+  
+  position_means <- dt[
+    i = 1:sample_size,
+    j = .(pos_mean = mean(Count)),
+    keyby = Position
+  ]
+  position_means <- position_means[-1]
+  fallback <- setNames(averages, pos_order)
+  
+  position_means <- merge(
+    data.table(Position = pos_order),
+    position_means,
+    by = "Position",
+    all.x = TRUE
+  )
+  
+  position_means[
+    is.na(pos_mean),
+    pos_mean := fallback[Position]
+  ]
+  position_means[, Position := factor(Position, levels = pos_order)]
+  
+  setorder(position_means, Position)
+  return(position_means[["pos_mean"]])
+  
+  
+}
+```
+
+
+```{r}
+# season data without playoffs
+player_stats_df <- read.csv(
+  "~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/data/analysis/player_info.csv", header=TRUE
+)
+player_stats_dt <- copy(player_stats_df)
+setDT(player_stats_dt)
+rm(player_stats_df)
+player_stats_dt[j = "match_date" := as.Date(match_date)]
+
+game_runs_df <- read.csv(
+  "~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/data/analysis/game_runs_df.csv"
+)
+game_runs_dt <- copy(game_runs_df)
+setDT(game_runs_dt)
+rm(game_runs_df)
+game_runs_dt[j = "date" := as.Date(date)]
+
+starting_squads_df <- read.csv(
+  "~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/data/analysis/starting_squads.csv"
+)
+starting_squads_dt <- copy(starting_squads_df)
+setDT(starting_squads_dt)
+rm(starting_squads_df)
+
+
+```
+
+```{r}
+
+stat_names <- c(
+  "player_id",
+  "homeruns", "homeruns_tries",
+  "scorings", "scorings_tries",
+  "match_date",
+  "runs", "runs_tries",
+  "batpe_succeeded_0", "batpe_outs_0", "batpe_caughts_0", "batpe_tries_0",
+  "batpe_succeeded_1", "batpe_outs_1", "batpe_caughts_1", "batpe_tries_1",
+  "batpe_succeeded_2", "batpe_outs_2", "batpe_caughts_2", "batpe_tries_2",
+  "batpe_succeeded_3", "batpe_outs_3", "batpe_caughts_3", "batpe_tries_3",
+  "batpe_total_succeeded", "batpe_total_outs", "batpe_total_caughts",
+  "batpe_total_tries",
+  "batadv_succeeded", "batadv_caughts", "batadv_outs", "batadv_tries",
+  "runpadv_succeeded", "runpadv_caughts", "runpadv_outs", "runpadv_tries",
+  "runtadv_succeeded", "runtadv_caughts", "runtadv_out", "runtadv_tries",
+  "turns_at_bat"
+)
+
+player_stats_dt <- player_stats_dt[, ..stat_names]
+
+player_stats_dt[, `:=`(
+  home_run_percentage =
+    homeruns / homeruns_tries,
+
+  scoring_percentage =
+    scorings / scorings_tries,
+
+  run_percentage =
+    runs / runs_tries,
+
+  batpe_succeeded_0_percentage =
+    batpe_succeeded_0 / batpe_tries_0,
+
+  batpe_outs_0_percentage =
+    batpe_outs_0 / batpe_tries_0,
+
+  batpe_caughts_0_percentage =
+    batpe_caughts_0 / batpe_tries_0,
+
+  batpe_succeeded_1_percentage =
+    batpe_succeeded_1 / batpe_tries_1,
+
+  batpe_outs_1_percentage =
+    batpe_outs_1 / batpe_tries_1,
+
+  batpe_caughts_1_percentage =
+    batpe_caughts_1 / batpe_tries_1,
+
+  batpe_succeeded_2_percentage =
+    batpe_succeeded_2 / batpe_tries_2,
+
+  batpe_outs_2_percentage =
+    batpe_outs_2 / batpe_tries_2,
+
+  batpe_caughts_2_percentage =
+    batpe_caughts_2 / batpe_tries_2,
+
+  batpe_succeeded_3_percentage =
+    batpe_succeeded_3 / batpe_tries_3,
+
+  batpe_outs_3_percentage =
+    batpe_outs_3 / batpe_tries_3,
+
+  batpe_caughts_3_percentage =
+    batpe_caughts_3 / batpe_tries_3,
+
+  batadv_succeeded_precentage =
+    batadv_succeeded / batadv_tries,
+
+  batadv_caughts_percntage =
+    batadv_caughts / batadv_tries,
+
+  batadv_outs_percentage =
+    batadv_outs / batadv_tries,
+
+  runpadv_succeeded_percentage =
+    runpadv_succeeded / runpadv_tries,
+
+  runpadv_caughts_percentage =
+    runpadv_caughts / runpadv_tries,
+
+  runpadv_outs_percentage =
+    runpadv_outs / runpadv_tries,
+
+  runtadv_succeeded_percentage =
+    runtadv_succeeded / runtadv_tries,
+
+  runtadv_caughts_percentage =
+    runtadv_caughts / runtadv_tries,
+
+  runtadv_out_percentage =
+    runtadv_out / runtadv_tries
+)]
+
+# Replace Inf/-Inf and NA with 0
+player_stats_dt[, names(player_stats_dt) := lapply(.SD, function(x) {
+  x[is.na(x) | is.infinite(x)] <- 0
+  x
+})]
+
+```
+
+
+
+
+
+```{r}
+# 30 for the scoring_percentage,batpe_succeeded_3_percentage
+
+pos_order <- c("p000", "p100", "p010", "p001", "p110", "p101", "p011", "p111")
+
+accuracies <- c()
+
+variable_names <- names(player_stats_dt)[grepl("percentage", names(player_stats_dt))]
+problem_games <- c()
+for(sample_size in c(10)){
+  n <- nrow(game_runs_dt)
+  pb <- txtProgressBar(min = 0, max = n, style = 3)
+  player_list <- list()
+  for (i in seq_len(n)) {
+    game <- game_runs_dt[i]
+    game_date <- game$date
+
+    lineup_home <- starting_squads_dt[i = game_id == game[["id"]] & team_role == "home"]
+    lineup_away <- starting_squads_dt[i = game_id == game[["id"]] & team_role == "away"]
+    
+    lineup_home_id <- lineup_home[["player_id"]]
+    lineup_away_id <- lineup_away[["player_id"]]
+    
+    
+    player_stats_home <- player_stats_dt[
+      i = match_date < game_date & player_id %in% lineup_home_id,
+      j = setNames(
+        lapply(variable_names, function(variable_name) {
+          mean(head(get(variable_name), sample_size), na.rm = TRUE)
+        }),
+        variable_names
+      ),
+      keyby = player_id
+    ]
+    player_stats_home <- right_join(
+      player_stats_home, lineup_home[j = .(player_id, att_pos)], by = "player_id"
+    )
+    # global mean, this is changed in future to more accurate
+    player_stats_home[
+      j = (variable_names) := lapply(.SD, \(x) fifelse(is.na(x), 0, x)),
+      .SDcols = variable_names
+    ]
+    setorder(player_stats_home, att_pos)
+    
+    player_stats_away <- player_stats_dt[
+      i = match_date < game_date & player_id %in% lineup_away_id,
+      j = setNames(
+        lapply(variable_names, function(variable_name) {
+          mean(head(get(variable_name), sample_size), na.rm = TRUE)
+        }),
+        variable_names
+      ),
+      keyby = player_id
+    ]
+    player_stats_away <- right_join(
+      player_stats_away,lineup_away[j = .(player_id, att_pos)], by = "player_id"
+    )
+    # global mean, this is changed in future to more accurate
+    player_stats_away[
+      j = (variable_names) := lapply(.SD, \(x) fifelse(is.na(x), 0.22, x)),
+      .SDcols = variable_names
+    ]
+    
+    setorder(player_stats_away, att_pos)
+    
+    if (all(
+      sapply(variable_names, \(x) {
+        length(player_stats_home[[x]]) == length(player_stats_away[[x]])
+      })
+    )) {      
+      player_stats_diff <- player_stats_home[, ..variable_names] - player_stats_away[, ..variable_names]
+      player_stats_diff_df <- data.frame(t(as.vector(as.matrix(player_stats_diff))))
+      names(player_stats_diff_df) <- paste(
+        rep(variable_names, each = 12), rep(1:12, times = length(variable_names)), sep = "_"
+      )
+      player_stats_diff_df[["result"]] <- game$result
+      player_stats_diff_df[["date"]] <- game$date
+      player_stats_diff_df[["id"]] <- game$id
+      player_list[[i]] <- player_stats_diff_df
+    }else{
+      problem_games <- c(problem_games, game[["id"]])
+    }
+
+    setTxtProgressBar(pb, i)
+  }
+  close(pb)
+  player_dt <- rbindlist(player_list)
+  setDT(player_dt)
+  player_dt_complete <- player_dt[complete.cases(player_dt)]
+  
+  
+  setorder(player_dt, date)
+  set.seed(420)
+  
+  # 80/20 train/test split
+  n <- nrow(player_dt_complete)
+  train_n <- floor(0.8 * n)
+  
+  train <- player_dt_complete[1:train_n]
+  test  <- player_dt_complete[(train_n + 1):n]
+  train <- train[j = !c("date", "id")]
+  test <- test[j = !c("date", "id")]
+  
+  
+  # # Fit logistic regression
+  wp_glm <- glm(
+    result ~ .,
+    data = train,
+    family = binomial()
+  )
+
+  # Predicted probability
+  test[, pred_prob := predict(wp_glm, newdata = test, type = "response")]
+  
+  # Predicted winner
+  test[, pred_result := as.integer(pred_prob >= 0.5)]
+  
+  # Prediction accuracy
+  accuracy <- mean(test$pred_result == test$result)
+  accuracies <- c(accuracies,accuracy)
+  
+  wp_rf <- ranger(
+    result ~ .,
+    data = train,
+    probability = TRUE,
+    num.trees = 500,
+    mtry = floor(sqrt(ncol(train) - 1))
+  )
+
+  test[, pred_prob := predict(wp_rf, data = test)$predictions[, 1]]
+  test[, pred_result := as.integer(pred_prob >= 0.5)]
+
+  # Prediction accuracy
+  accuracy <- mean(test$pred_result == test$result)
+  
+}
+table(
+  Predicted = test$pred_result,
+  Actual = test$result
+)
+
+```
+
+```{r}
+wp_rf <- ranger(
+  result ~ .,
+  data = train,
+  probability = TRUE,
+  num.trees = 500,
+  mtry = floor(sqrt(ncol(train) - 1)),
+  importance = "permutation"
+)
+rf_importance <- sort(
+  importance(wp_rf),
+  decreasing = TRUE
+)
+
+
+
+top_n <- 15
+
+par(mar = c(5, 15, 4, 2))
+barplot(
+  rf_importance[1:top_n],
+  horiz = TRUE,
+  las = 1,
+  main = "Top 15 Variable Importance",
+  xlab = "Permutation importance",
+  cex.names = 0.8
+)
+
+```
+
+
+```{r}
+xgb_train <- train
+xgb_test  <- test
+
+xgb_features <- setdiff(
+  names(xgb_train),
+  "result"
+)
+
+X_xgb_train <- as.matrix(xgb_train[, ..xgb_features])
+
+X_xgb_test <- as.matrix(xgb_test[, ..xgb_features])
+
+y_xgb_train <- xgb_train$result
+y_xgb_test  <- xgb_test$result
+
+wp_xgb <- xgboost(
+  data = X_xgb_train,
+  label = y_xgb_train,
+  objective = "binary:logistic",
+  nrounds = 300,
+  max_depth = 4,
+  eta = 0.03,
+  subsample = 0.8,
+  colsample_bytree = 0.8,
+  eval_metric = "logloss",
+  verbose = 0
+)
+
+xgb_test[, pred_prob := predict(wp_xgb, X_xgb_test)]
+
+xgb_test[, pred_result := as.integer(pred_prob >= 0.5)]
+
+xgb_accuracy <- mean(xgb_test$pred_result == y_xgb_test)
+
+xgb_accuracy
+```
+
+```{r}
+# 30 for the pos
+
+pos_order <- c("p000", "p100", "p010", "p001", "p110", "p101", "p011", "p111")
+
+accuracies <- c()
+
+variable_names <- names(player_stats_dt)[grepl("percentage", names(player_stats_dt))]
+problem_games <- c()
+for(sample_size in c(5,10,15,20,25,30,35,40,45,50)){
+  n <- nrow(game_runs_dt)
+  pb <- txtProgressBar(min = 0, max = n, style = 3)
+  player_dt <- list()
+  for (i in seq_len(n)) {
+    game <- game_runs_dt[i]
+    game_date <- game$date
+
+    
+
+    
+
+    setTxtProgressBar(pb, i)
+  }
+  close(pb)
+  player_dt <- rbindlist(player_dt)
+  setDT(player_dt)
+  player_dt_complete <- player_dt[complete.cases(player_dt)]
+  
+  setorder(player_dt, date)
+  set.seed(420)
+  
+  # 80/20 train/test split
+  n <- nrow(player_dt_complete)
+  train_n <- floor(0.8 * n)
+  
+  train <- player_dt_complete[1:train_n]
+  test  <- player_dt_complete[(train_n + 1):n]
+  train <- train[j = !c("date", "id")]
+  test <- test[j = !c("date", "id")]
+  
+  
+  # # Fit logistic regression
+  # wp_glm <- glm(
+  #   result ~ .,
+  #   data = train,
+  #   family = binomial()
+  # )
+  # 
+  # # Predicted probability
+  # test[, pred_prob := predict(wp_glm, newdata = test, type = "response")]
+  # 
+  # # Predicted winner
+  # test[, pred_result := as.integer(pred_prob >= 0.5)]
+  
+  wp_rf <- ranger(
+    result ~ .,
+    data = train,
+    probability = TRUE,
+    num.trees = 500,
+    mtry = floor(sqrt(ncol(train) - 1))
+  )
+
+  test[, pred_prob := predict(wp_rf, data = test)$predictions[, 1]]
+  test[, pred_result := as.integer(pred_prob >= 0.5)]
+  
+  # Prediction accuracy
+  accuracy <- mean(test$pred_result == test$result)
+  accuracies <- c(accuracies,accuracy)
+}
+table(
+  Predicted = test$pred_result,
+  Actual = test$result
+)
+```
+
+
+```{r}
+
+
+wp_rf <- ranger(
+  result ~ .,
+  data = train,
+  probability = TRUE,
+  num.trees = 500,
+  mtry = floor(sqrt(ncol(train) - 1))
+)
+
+test[, pred_prob := predict(wp_rf, data = test)$predictions[, 1]]
+test[, pred_result := as.integer(pred_prob >= 0.5)]
+
+# Prediction accuracy
+accuracy <- mean(test$pred_result == test$result)
+
+wp_rf <- ranger(
+  result ~ .,
+  data = train,
+  probability = TRUE,
+  num.trees = 500,
+  mtry = floor(sqrt(ncol(train) - 1)),
+  importance = "permutation"
+)
+rf_importance <- sort(
+  importance(wp_rf),
+  decreasing = TRUE
+)
+
+top_n <- 15
+
+par(mar = c(5, 15, 4, 2))
+barplot(
+  rf_importance[1:top_n],
+  horiz = TRUE,
+  las = 1,
+  main = "Top 15 Variable Importance",
+  xlab = "Permutation importance",
+  cex.names = 0.8
+)
+
+```
+
+
+```{r}
+
+pesapallo_dt <- merge(
+  player_dt,
+  pwt_dt[j = .(game_id, pwt_diff,home_home_pwt,away_away_pwt)],
+  by.x = "id", by.y = "game_id")
+setorder(pesapallo_dt, date)
+set.seed(420)
+
+# 80/20 train/test split
+n <- nrow(pesapallo_dt)
+train_n <- floor(0.8 * n)
+
+train <- pesapallo_dt[1:train_n]
+test  <- pesapallo_dt[(train_n + 1):n]
+train <- train[j = !c("date", "id")]
+test <- test[j = !c("date", "id")]
+
+xgb_train <- train
+xgb_test  <- test
+
+xgb_features <- setdiff(
+  names(xgb_train),
+  "result"
+)
+
+X_xgb_train <- as.matrix(xgb_train[, ..xgb_features])
+
+X_xgb_test <- as.matrix(xgb_test[, ..xgb_features])
+
+y_xgb_train <- xgb_train$result
+y_xgb_test  <- xgb_test$result
+
+wp_xgb <- xgboost(
+  data = X_xgb_train,
+  label = y_xgb_train,
+  objective = "binary:logistic",
+  nrounds = 300,
+  max_depth = 4,
+  eta = 0.03,
+  subsample = 0.8,
+  colsample_bytree = 0.8,
+  eval_metric = "logloss",
+  verbose = 0
+)
+
+xgb_test[, pred_prob := predict(wp_xgb, X_xgb_test)]
+
+xgb_test[, pred_result := as.integer(pred_prob >= 0.5)]
+
+xgb_accuracy <- mean(xgb_test$pred_result == y_xgb_test)
+
+xgb_accuracy
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

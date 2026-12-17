@@ -1,5 +1,6 @@
 import os
 from bisect import bisect_left
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -31,20 +32,207 @@ def normalize_id(values):
     return values.astype("string").str.strip().str.replace(r"\.0$", "", regex=True)
 
 
-def prepare_data(base_path=BASE_PATH):
+MATCH_METADATA_FILES = ("referees", "prizes", "spectators")
+PRIZE_RANKS = {1: "first", 2: "second", 5: "first", 6: "second"}
+PRIZE_RATE_FEATURES = ("prize_first_rate", "prize_second_rate")
+
+
+def build_player_prize_histories(matches, squads, prizes):
+    """Build one row per played match and player, keyed by Finnish calendar day."""
+    dates = (
+        pd.to_datetime(matches.set_index("game_id", verify_integrity=True)["date"], utc=True)
+        .dt.tz_convert("Europe/Helsinki").dt.normalize()
+    )
+    keys = ["game_id", "team_role", "player_id"]
+    appearances = squads.loc[squads["att_pos"].between(1, N_PLAYERS), keys].dropna().copy()
+    appearances["player_id"] = normalize_id(appearances["player_id"])
+    appearances["day"] = appearances["game_id"].map(dates)
+    appearances = appearances.dropna(subset=["day"]).drop_duplicates(keys)
+    awards = prizes.loc[prizes["prize_id"].isin(PRIZE_RANKS), keys + ["prize_id"]].copy()
+    awards["player_id"] = normalize_id(awards["player_id"])
+    awards["rank"] = awards["prize_id"].map(PRIZE_RANKS)
+    side_keys = ["game_id", "team_role"]
+    reported_sides = pd.MultiIndex.from_frame(awards[side_keys].drop_duplicates())
+    side_reported = pd.MultiIndex.from_frame(appearances[side_keys]).isin(reported_sides)
+    for position, feature in zip(("first", "second"), PRIZE_RATE_FEATURES):
+        winners = pd.MultiIndex.from_frame(awards.loc[awards["rank"].eq(position), keys].drop_duplicates())
+        won = pd.MultiIndex.from_frame(appearances[keys]).isin(winners)
+        appearances[feature] = np.where(side_reported, won.astype(float), np.nan)
+
+    appearances = appearances.sort_values(["day", "game_id"])
+    return {
+        player_id: (rows["day"].tolist(), rows[list(PRIZE_RATE_FEATURES)].to_numpy(dtype=float))
+        for player_id, rows in appearances.groupby("player_id", sort=False)
+    }
+
+
+def player_prize_rates(histories, player_id, cutoff, sample_size):
+    """Count each prize among documented appearances within the last N played games."""
+    if player_id not in histories:
+        return np.full(len(PRIZE_RATE_FEATURES), np.nan)
+    days, awards = histories[player_id]
+    end = bisect_left(days, cutoff)
+    recent = awards[max(0, end - sample_size):end]
+    observed = np.isfinite(recent).sum(axis=0)
+    return np.divide(
+        np.nansum(recent, axis=0), observed,
+        out=np.full(len(PRIZE_RATE_FEATURES), np.nan), where=observed > 0,
+    )
+
+
+def build_match_metadata_features(
+    matches, ml_dir, *, windows=(10, 30),
+    include_current_attendance=False, include_current_referees=False,
+):
+    """Summarize prior match metadata using a strict Finnish calendar-day cutoff.
+
+    Current prizes are excluded. Enable current attendance and referee
+    assignments only when they are known at prediction time. Referee profiles
+    use outcomes and assignments from earlier calendar days.
+    """
+    ml_dir = Path(ml_dir)
+    referees = pd.read_pickle(ml_dir / "referees.pickle")
+    spectators = pd.read_pickle(ml_dir / "spectators.pickle")
+    if not windows or any(n <= 0 for n in windows):
+        raise ValueError("History windows must be positive.")
+    fixtures = matches[["game_id", "date", "league", "home", "away"]].copy()
+    fixtures["day"] = (
+        pd.to_datetime(fixtures["date"], utc=True).dt.tz_convert("Europe/Helsinki")
+        .dt.normalize().astype("int64")
+    )
+    sides = pd.concat([
+        fixtures[["game_id", "league", "day", role]].rename(columns={role: "team"})
+        .assign(team_role=role)
+        for role in ("home", "away")
+    ], ignore_index=True)
+    sorted_sides = sides.sort_values(["day", "game_id"])
+
+    attendance = spectators[["game_id", "spectators"]].copy()
+    attendance["spectators"] = pd.to_numeric(attendance["spectators"], errors="coerce")
+    attendance = attendance.loc[attendance["spectators"].ge(0)]
+    attendance["log_gate"] = np.log1p(attendance["spectators"])
+    attendance = sorted_sides.merge(
+        attendance[["game_id", "log_gate"]], on="game_id", validate="many_to_one"
+    )
+
+    officials = referees.loc[
+        referees["referee_role"].isin(["PT", "ST"]), ["game_id", "id", "referee_role"]
+    ].dropna().merge(fixtures[["game_id", "league", "day"]], on="game_id", validate="many_to_one")
+    if officials.duplicated(["game_id", "referee_role"]).any():
+        raise ValueError("A match has more than one referee in the same role.")
+    officials = officials.sort_values(["day", "game_id"])
+    officials["experience"] = officials.groupby(["league", "referee_role", "id"]).cumcount()
+    officials["experience"] = np.log1p(officials.groupby(
+        ["league", "referee_role", "id", "day"]
+    )["experience"].transform("min"))
+    official_sides = sorted_sides.merge(
+        officials[["game_id", "referee_role", "id", "experience"]], on="game_id"
+    )
+
+    def history(rows, keys, values):
+        return {
+            key: (group["day"].tolist(), group[values].to_numpy(dtype=float))
+            for key, group in rows.sort_values("day", kind="stable").groupby(keys, sort=False)
+        }
+
+    def prior(records, key, day):
+        record = records.get(key)
+        if record is None:
+            return np.empty((0, 0))
+        dates, values = record
+        end = bisect_left(dates, day)
+        return values[max(0, end - max_window):end]
+
+    max_window = max(windows)
+    crowd_history = history(attendance, ["league", "team", "team_role"], ["log_gate"])
+    ref_history = history(official_sides, ["league", "team", "referee_role"], ["id", "experience"])
+
+    assignments = {}
+    official_outcomes = {}
+    if include_current_referees:
+        assignments = officials.set_index(["game_id", "referee_role"])["id"].to_dict()
+        observed = officials.merge(matches[["game_id", "result"]], on="game_id", validate="many_to_one")
+        official_outcomes = history(
+            observed.dropna(subset=["result"]), ["league", "referee_role", "id"], ["result"]
+        )
+
+    rows = []
+    for game in fixtures.itertuples(index=False):
+        row = {"game_id": game.game_id}
+        if include_current_referees:
+            for ref_role in ("PT", "ST"):
+                assigned = assignments.get((game.game_id, ref_role))
+                preceding = prior(official_outcomes, (game.league, ref_role, assigned), game.day)
+                prefix = f"referee_current_{ref_role.lower()}"
+                row[f"{prefix}_log_experience"] = np.log1p(len(preceding)) if assigned is not None else np.nan
+                row[f"{prefix}_home_win_rate"] = (
+                    (preceding.sum() + 5.0) / (len(preceding) + 10)
+                    if assigned is not None else np.nan
+                )
+        for role in ("home", "away"):
+            team = getattr(game, role)
+            crowd = prior(crowd_history, (game.league, team, role), game.day)
+            refs = {
+                ref_role: prior(ref_history, (game.league, team, ref_role), game.day)
+                for ref_role in ("PT", "ST")
+            }
+            for n in windows:
+                row[f"attendance_{role}_log_gate_{n}"] = crowd[-n:].mean() if len(crowd) else np.nan
+                for ref_role, previous in refs.items():
+                    recent = previous[-n:]
+                    prefix = f"referee_{role}_{ref_role.lower()}"
+                    if include_current_referees:
+                        assigned = assignments.get((game.game_id, ref_role))
+                        row[f"referee_current_{role}_{ref_role.lower()}_familiarity_{n}"] = (
+                            np.mean(recent[:, 0] == assigned) if assigned is not None and len(recent) else np.nan
+                        )
+                    row[f"{prefix}_experience_{n}"] = recent[:, 1].mean() if len(recent) else np.nan
+                    row[f"{prefix}_repeat_share_{n}"] = (
+                        1 - len(np.unique(recent[:, 0])) / len(recent)
+                        if len(recent) >= 2 else np.nan
+                    )
+        rows.append(row)
+    features = pd.DataFrame.from_records(rows, columns=None if rows else ["game_id"])
+    if include_current_attendance:
+        features = features.merge(
+            attendance.loc[attendance["team_role"].eq("home"), ["game_id", "log_gate"]]
+            .rename(columns={"log_gate": "attendance_current_log_gate"}),
+            on="game_id", how="left", validate="one_to_one",
+        )
+    return features
+
+
+def prepare_data(
+    base_path=BASE_PATH, *, ml_dir=None, include_current_attendance=True, include_current_referees=True,
+):
     """Read and precompute everything that does NOT depend on the
     history window sizes. Returns a context dict that can be reused
-    across many build_datasets() calls."""
+    across many build_datasets() calls. Pass ml_dir to use the combined season exports.
+    Disable current attendance or referee inputs when they are unavailable at prediction time."""
 
-    # ---------- Read ----------
-    positions_df = pd.read_csv(
-        os.path.join(base_path, "all_positions.csv"),
-        dtype={"base_situation": str},
-    )
-    starting_squads_df = pd.read_csv(os.path.join(base_path, "starting_squads.csv"))
-    matches_df = pd.read_csv(os.path.join(base_path, "all_home_runner_at_3.csv"))
-    hit_stats_df = pd.read_csv(os.path.join(base_path, "hit_stats.csv"))
-    player_info_df = pd.read_csv(os.path.join(base_path, "player_info.csv"))
+    if ml_dir is None:
+        # ---------- Read ----------
+        positions_df = pd.read_csv(
+            os.path.join(base_path, "all_positions.csv"),
+            dtype={"base_situation": str},
+        )
+        starting_squads_df = pd.read_csv(os.path.join(base_path, "starting_squads.csv"))
+        matches_df = pd.read_csv(os.path.join(base_path, "all_home_runner_at_3.csv"))
+        hit_stats_df = pd.read_csv(os.path.join(base_path, "hit_stats.csv"))
+        player_info_df = pd.read_csv(os.path.join(base_path, "player_info.csv"))
+
+    else:
+        from ml_season_data import load_ml_season_data
+
+        positions_df, starting_squads_df, matches_df, hit_stats_df, player_info_df = (
+            load_ml_season_data(ml_dir)
+        )
+        from schedule_features import schedule_features
+
+        schedule = schedule_features(
+            matches_df, Path(ml_dir).parent / "stadium_town_coordinates.json",
+        )
+        matches_df = matches_df.merge(schedule, on="game_id", how="left", validate="one_to_one")
 
     # ---------- Prepare ----------
     positions_df["date"] = pd.to_datetime(positions_df["date"], utc=True)
@@ -87,6 +275,22 @@ def prepare_data(base_path=BASE_PATH):
 
     for col in point_vars:
         hit_stats_df[col] = pd.to_numeric(hit_stats_df[col], errors="coerce").fillna(0)
+
+    match_metadata = None
+    prize_histories = None
+    if ml_dir is not None:
+        available = [(Path(ml_dir) / f"{name}.pickle").is_file() for name in MATCH_METADATA_FILES]
+        if any(available):
+            if not all(available):
+                raise FileNotFoundError("Expected referees, prizes, and spectators pickles in the ML folder.")
+            match_metadata = build_match_metadata_features(
+                matches_df, ml_dir,
+                include_current_attendance=include_current_attendance,
+                include_current_referees=include_current_referees,
+            )
+            prize_histories = build_player_prize_histories(
+                matches_df, starting_squads_df, pd.read_pickle(Path(ml_dir) / "prizes.pickle")
+            )
 
     # ---------- Hit statistics per game/batter ----------
     hit_aggregated = (
@@ -188,10 +392,11 @@ def prepare_data(base_path=BASE_PATH):
     # ---------- Team position histories ----------
     team_position_histories = {}
     for team_id, group in positions_df.groupby("team_id"):
-        by_match = group.pivot(index="date", columns="base_situation", values="positions")
+        match_index = ["date", "game_id"] if "game_id" in group.columns else ["date"]
+        by_match = group.pivot(index=match_index, columns="base_situation", values="positions")
         by_match = by_match.sort_index().reindex(columns=POSITION_LEVELS)
         team_position_histories[team_id] = {
-            "dates": by_match.index.tolist(),
+            "dates": by_match.index.get_level_values("date").tolist(),
             "values": by_match.to_numpy(dtype=float),
         }
 
@@ -229,6 +434,8 @@ def prepare_data(base_path=BASE_PATH):
 
     return {
         "matches_df": matches_df,
+        "match_metadata_features": match_metadata,
+        "player_prize_histories": prize_histories,
         "lineups_by_game": {g: grp for g, grp in starting_squads_df.groupby("game_id")},
         "feature_cols": feature_cols,
         "zero_features": zero_features,
@@ -274,6 +481,7 @@ def build_datasets(
     save_dir=None,
     progress=True,
     start_year=None,
+    prize_sample_size=None,
 ):
     """Build all model datasets for a given set of history window sizes.
 
@@ -296,6 +504,8 @@ def build_datasets(
         Show the tqdm progress bar.
     start_year : int, optional
         First Finnish calendar year to predict. Older games remain in history.
+    prize_sample_size : int, optional
+        Number of previous appearances for prize rates. Defaults to player_sample_size.
 
     Returns
     -------
@@ -318,6 +528,16 @@ def build_datasets(
     team_position_histories = ctx["team_position_histories"]
     player_histories = ctx["player_histories"]
     n_pf = len(player_feature_cols)
+    player_prize_histories = ctx.get("player_prize_histories")
+    prize_sample_size = player_sample_size if prize_sample_size is None else prize_sample_size
+    if prize_sample_size <= 0:
+        raise ValueError("The prize sample size must be positive.")
+    prize_feature_cols = [
+        f"{role}_{feature}_{position}"
+        for role in ("home", "away")
+        for feature in PRIZE_RATE_FEATURES
+        for position in range(1, N_PLAYERS + 1)
+    ] if player_prize_histories is not None else []
 
     # ---------- Feature functions (use the window parameters) ----------
     def get_player_features(player_id, match_date):
@@ -417,6 +637,9 @@ def build_datasets(
         # A previous kickoff does not establish that its stats were available.
         cutoff = game_date.tz_convert("Europe/Helsinki").normalize()
         lineups = lineups_by_game.get(game_id, pd.DataFrame())
+        if hasattr(game, "league") and not lineups.empty:
+            # The export can include an extra reserve after the 12 starting slots.
+            lineups = lineups.loc[lineups["att_pos"].between(1, N_PLAYERS)]
 
         # Player features in batting order
         player_feature_row = {"game_id": game_id}
@@ -442,6 +665,12 @@ def build_datasets(
                     features = np.full(n_pf, np.nan)
                 for feature, value in zip(player_feature_cols, features):
                     player_feature_row[f"{role}_{feature}_{position}"] = value
+                if player_prize_histories is not None:
+                    rates = player_prize_rates(
+                        player_prize_histories, players_by_position.get(position), cutoff, prize_sample_size
+                    )
+                    for feature, value in zip(PRIZE_RATE_FEATURES, rates):
+                        player_feature_row[f"{role}_{feature}_{position}"] = value
         player_feature_rows.append(player_feature_row)
 
         # Match info
@@ -485,7 +714,7 @@ def build_datasets(
     teams_out = pd.DataFrame(team_rows)
     player_features_out = pd.DataFrame(
         player_feature_rows,
-        columns=["game_id"] + home_player_cols + away_player_cols,
+        columns=["game_id"] + home_player_cols + away_player_cols + prize_feature_cols,
     )
     batters_model_out, model_feature_cols = create_model_features(batters_out)
     pitchers_model_out, _ = create_model_features(pitchers_out)
@@ -501,6 +730,33 @@ def build_datasets(
         "model_feature_cols": model_feature_cols,
     }
 
+    from ml_season_data import CONTEXT_COLUMNS
+
+    metadata = [col for col in CONTEXT_COLUMNS if col in matches_df.columns]
+    if metadata:
+        match_context = matches_df[["game_id", *metadata]]
+        for name, table in result.items():
+            if isinstance(table, pd.DataFrame):
+                result[name] = table.merge(
+                    match_context, on="game_id", how="left", validate="many_to_one"
+                )
+        from schedule_features import SCHEDULE_COLUMNS
+
+        context = ["home_team", "away_team", "stadium", "town"]
+        context += [col for col in SCHEDULE_COLUMNS if col in matches_df.columns]
+        result["matches"] = result["matches"].merge(
+            matches_df[["game_id", *context]], on="game_id", validate="one_to_one"
+        )
+
+    if prize_feature_cols:
+        result["player_prize_feature_cols"] = prize_feature_cols
+    match_metadata = ctx.get("match_metadata_features")
+    if match_metadata is not None:
+        result["matches"] = result["matches"].merge(
+            match_metadata, on="game_id", how="left", validate="one_to_one"
+        )
+        result["match_metadata_feature_cols"] = match_metadata.columns.drop("game_id").tolist()
+
     if save_dir is not None:
         os.makedirs(save_dir, exist_ok=True)
         for name in ["matches", "batters", "pitchers", "batters_model",
@@ -511,6 +767,21 @@ def build_datasets(
 
 
 if __name__ == "__main__":
-    # Example: run once with the original defaults and save
-    out = build_datasets(save_dir=os.path.join(BASE_PATH, "nn_data"))
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Build historical NN feature tables.")
+    parser.add_argument("--ml-dir", type=Path, default=Path(__file__).resolve().parents[1] / "data" / "ml")
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--start-year", type=int)
+    parser.add_argument("--prize-sample-size", type=int)
+    parser.add_argument("--without-current-attendance", action="store_true")
+    parser.add_argument("--without-current-referees", action="store_true")
+    args = parser.parse_args()
+    out = build_datasets(
+        ctx=prepare_data(
+            ml_dir=args.ml_dir, include_current_attendance=not args.without_current_attendance,
+            include_current_referees=not args.without_current_referees,
+        ),
+        save_dir=args.output_dir, start_year=args.start_year, prize_sample_size=args.prize_sample_size,
+    )
     print({k: v.shape for k, v in out.items() if hasattr(v, "shape")})

@@ -1,0 +1,35 @@
+---
+title: "Hit_evaluation"
+author: "Markus Linjamäki"
+date: "2024-10-15"
+output: html_document
+---
+
+```{r}
+library(stats)
+library(dplyr)
+```
+
+
+```{r}
+# import hit stats
+
+season_hits <- read.csv("~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/src/season_hits.csv")
+season_hits <- season_hits %>%
+               mutate(fb = factor(fb, levels = 0:1,ordered = F),
+                      sb = factor(sb, levels = 0:1, ordered = F),
+                      tb = factor(tb, levels = 0:1, ordered = F),
+                      period = factor(period, levels = 0:1, ordered = F))
+head(season_hits)
+
+```
+
+```{r}
+model <- glm(result ~ advance + strike + wound + 
+                      wound + run + diff + period,family=binomial(link='logit'),
+                      weights = count, data=season_hits)
+
+summary(model)
+#plot(model)
+```
+

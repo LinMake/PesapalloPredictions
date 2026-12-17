@@ -1,0 +1,13 @@
+---
+title: "game_analysis"
+author: "Markus Linjamäki"
+date: "2023-12-29"
+output: html_document
+---
+
+```{r}
+humidity_stats <- read.csv("~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/src/humidity_stats.csv")
+hum_lm <- lm(runs ~ humidity, data = humidity_stats)
+summary(hum_lm)
+```
+

@@ -1,0 +1,4 @@
+On-base Plus Slugging Plus (OPS+)
+
+OPS
+adds on-base percentage and slugging percentage to get one number that unites the two.

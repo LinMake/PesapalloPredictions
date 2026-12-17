@@ -1,0 +1,47 @@
+---
+title: "Game position analysis"
+author: "Markus Linjamäki"
+date: "2026-09-21"
+output: html_document
+---
+
+```{r}
+library(data.table)
+library(dplyr)
+```
+
+```{r}
+all_home_runner_at_3 <- read.csv(
+  "~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/data/analysis/all_home_runner_at_3.csv"
+)
+home_runner_at_3_dt <- copy(all_home_runner_at_3)
+setDT(home_runner_at_3_dt)
+home_runner_at_3_dt[j = "date" := as.Date(date)]
+setorder(home_runner_at_3_dt, -date)
+rm(all_home_runner_at_3)
+
+game_positions_df <- read.csv(
+  "~/Yliopisto/Ohjelmointi/OmatProjektit/Pesapallo/data/analysis/game_positions.csv",
+  colClasses = c(Position = "character")
+)
+game_positions_dt <- copy(game_positions_df)
+setDT(game_positions_dt)
+game_positions_dt[j = "date" := as.Date(date)]
+setorder(game_positions_dt, -date)
+
+rm(game_positions_df)
+
+```
+
+```{r}
+ind <- 2341
+game_id_val <- home_runner_at_3_dt$game_id[ind]
+home_id_val <- home_runner_at_3_dt[game_id == game_id_val, j = home]
+away_id_val <- home_runner_at_3_dt[game_id == game_id_val, j = away]
+
+game_pos_home <- game_positions_dt[game_id == game_id_val & team_id == home_id_val]
+runner_at_3_home <- home_runner_at_3_dt[game_id == game_id_val, j = home_runner_at_3]
+runner_at_3_away <- home_runner_at_3_dt[game_id == game_id_val, j = away_runner_at_3]
+
+```
+
